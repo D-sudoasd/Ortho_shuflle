@@ -245,3 +245,34 @@ class TrajectoryValidationError(ValueError):
     def __str__(self) -> str:
         first = self.issues[0]
         return f"trajectory row {first.row}, {first.column}: {first.message}"
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterGrid2DConfig:
+    base: SimulationConfig
+    axis1: SweepAxis
+    start1: float
+    stop1: float
+    points1: int
+    axis2: SweepAxis
+    start2: float
+    stop2: float
+    points2: int
+    tracked_hkls: tuple[tuple[int, int, int], ...] = ((1, 1, 0), (0, 2, 0), (0, 2, 1), (1, 3, 1))
+    shuffle_branch1: ShuffleBranch = "lower"
+    shuffle_branch2: ShuffleBranch = "lower"
+    max_states: int = 2500
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterGrid2DResult:
+    config: ParameterGrid2DConfig
+    axis1_values: NDArray[np.float64]
+    axis2_values: NDArray[np.float64]
+    two_theta_deg: NDArray[np.float64]
+    tracked_hkls: tuple[tuple[int, int, int], ...]
+    structure_factor_squared: NDArray[np.float64]
+    peak_two_theta_deg: NDArray[np.float64]
+    intensity_model: NDArray[np.float64]
+    spectrum_global_max: float
+    backend: str

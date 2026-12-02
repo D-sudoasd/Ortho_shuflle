@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import numpy as np
 import plotly.graph_objects as go
 
+from orthoxrd import gpu
 from orthoxrd.i18n import t
 from orthoxrd.structure_coordinates import StructureAxis as F2Axis
 from orthoxrd.structure_coordinates import StructureBranch as F2Branch
@@ -14,8 +15,8 @@ from orthoxrd.structure_coordinates import (
     y_from_structure_coordinate,
 )
 from orthoxrd.structure_factor import (
-    analytic_unit_structure_factor_squared,
     normalized_shuffle_from_y,
+    validate_y,
 )
 from orthoxrd.ui_plot_theme import SERIES, plot_layout
 
@@ -42,22 +43,14 @@ def plot_f2_evolution(
         ],
         dtype=np.float64,
     )
+    for y_value in y_values:
+        validate_y(float(y_value))
+    f2_matrix = gpu.evaluate_unit_f2_grid(hkls, y_values)
     figure = go.Figure()
     rows: list[dict[str, float | str]] = []
     for index, (h_value, k_value, l_value) in enumerate(hkls):
         label = f"{h_value}{k_value}{l_value}"
-        f2_values = np.asarray(
-            [
-                analytic_unit_structure_factor_squared(
-                    h_value,
-                    k_value,
-                    l_value,
-                    float(y_value),
-                )
-                for y_value in y_values
-            ],
-            dtype=np.float64,
-        )
+        f2_values = f2_matrix[index]
         figure.add_scatter(
             x=x_values,
             y=f2_values,

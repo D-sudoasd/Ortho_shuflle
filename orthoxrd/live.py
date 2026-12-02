@@ -10,6 +10,7 @@ from typing import Final, assert_never
 import numpy as np
 from numpy.typing import NDArray
 
+from orthoxrd import gpu
 from orthoxrd.batch_models import ShuffleBranch, SweepAxis
 from orthoxrd.config import SimulationConfig, config_hash
 from orthoxrd.models import LatticeParameters, RadiationLine
@@ -70,7 +71,14 @@ class LivePreviewResult:
     signature: str
 
 
-def generate_live_preview(config: LivePreviewConfig) -> LivePreviewResult:
+def generate_live_preview(
+    config: LivePreviewConfig,
+    *,
+    device: str | None = None,
+) -> LivePreviewResult:
+    if device is not None:
+        with gpu.device_context(device):
+            return generate_live_preview(config)
     values, baseline_index = _axis_values(config)
     _validate_size(config, len(values))
     rows: list[NDArray[np.float64]] = []
