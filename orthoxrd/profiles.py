@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
+from orthoxrd import gpu
 from orthoxrd.models import ProfileKind, Reflection, SpectrumPoint
 
 
@@ -50,6 +51,7 @@ def calculate_spectrum(
     profile_kind: ProfileKind,
     pseudo_voigt_eta: float,
     normalize: bool = True,
+    device: str | None = None,
 ) -> tuple[SpectrumPoint, ...]:
     arrays = calculate_spectrum_arrays(
         reflections,
@@ -59,6 +61,7 @@ def calculate_spectrum(
         fwhm_deg=fwhm_deg,
         profile_kind=profile_kind,
         pseudo_voigt_eta=pseudo_voigt_eta,
+        device=device,
     )
     intensities = arrays.intensity_rel_local if normalize else arrays.intensity_model
     return tuple(
@@ -76,36 +79,35 @@ def calculate_spectrum_arrays(
     fwhm_deg: float,
     profile_kind: ProfileKind,
     pseudo_voigt_eta: float,
+    device: str | None = None,
 ) -> SpectrumArrays:
     if points < 2:
         raise ValueError("points must be at least 2")
     if two_theta_max <= two_theta_min:
         raise ValueError("two-theta range is invalid")
     x_values = np.linspace(two_theta_min, two_theta_max, points, dtype=np.float64)
-    intensity_model = np.zeros(points, dtype=np.float64)
-    for reflection in reflections:
-        delta = x_values - reflection.two_theta_deg
-        active = np.abs(delta) <= 20.0 * fwhm_deg
-        if not np.any(active):
-            continue
-        match profile_kind:
-            case "gaussian":
-                sigma = fwhm_deg / (2.0 * math.sqrt(2.0 * math.log(2.0)))
-                profile = np.exp(-0.5 * (delta[active] / sigma) ** 2)
-            case "lorentzian":
-                gamma = fwhm_deg / 2.0
-                profile = 1.0 / (1.0 + (delta[active] / gamma) ** 2)
-            case "pseudo_voigt":
-                if pseudo_voigt_eta < 0 or pseudo_voigt_eta > 1:
-                    raise ValueError("pseudo-Voigt eta must be between 0 and 1")
-                sigma = fwhm_deg / (2.0 * math.sqrt(2.0 * math.log(2.0)))
-                gaussian = np.exp(-0.5 * (delta[active] / sigma) ** 2)
-                gamma = fwhm_deg / 2.0
-                lorentzian = 1.0 / (1.0 + (delta[active] / gamma) ** 2)
-                profile = pseudo_voigt_eta * lorentzian + (1.0 - pseudo_voigt_eta) * gaussian
-            case unreachable:
-                raise AssertionError(f"unreachable profile kind: {unreachable}")
-        intensity_model[active] += reflection.intensity_scaled * profile
+    if not reflections:
+        zeros = np.zeros(points, dtype=np.float64)
+        return SpectrumArrays(
+            two_theta_deg=x_values,
+            intensity_model=zeros,
+            intensity_rel_local=zeros.copy(),
+        )
+    centers = np.asarray(
+        [reflection.two_theta_deg for reflection in reflections], dtype=np.float64
+    )
+    weights = np.asarray(
+        [reflection.intensity_scaled for reflection in reflections], dtype=np.float64
+    )
+    intensity_model = gpu.synthesize_spectra_batch(
+        x_values,
+        centers,
+        weights,
+        fwhm_deg=fwhm_deg,
+        profile_kind=profile_kind,
+        pseudo_voigt_eta=pseudo_voigt_eta,
+        device=device,
+    )
     maximum = float(np.max(intensity_model, initial=0.0))
     intensity_rel_local = (
         intensity_model / maximum * 100.0 if maximum > 0 else intensity_model.copy()

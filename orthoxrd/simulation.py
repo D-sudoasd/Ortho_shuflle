@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from orthoxrd import gpu
 from orthoxrd.config import SimulationConfig
 from orthoxrd.models import RadiationLine, Reflection
 from orthoxrd.powder import calculate_reflections
@@ -28,7 +29,14 @@ class SimulationResult:
     spectrum: SpectrumArrays
 
 
-def calculate_simulation(config: SimulationConfig) -> SimulationResult:
+def calculate_simulation(
+    config: SimulationConfig,
+    *,
+    device: str | None = None,
+) -> SimulationResult:
+    if device is not None:
+        with gpu.device_context(device):
+            return calculate_simulation(config)
     weighted: list[tuple[int, RadiationLine, Reflection, float]] = []
     for line_index, line in enumerate(config.lines):
         reflections = calculate_reflections(

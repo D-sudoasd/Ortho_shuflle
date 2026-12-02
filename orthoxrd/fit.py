@@ -4,6 +4,9 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
+import numpy as np
+
+from orthoxrd import gpu
 from orthoxrd.config import SimulationConfig
 from orthoxrd.fit_models import (
     BestFit,
@@ -63,6 +66,8 @@ def run_discrete_peak_fit(
     config: SimulationConfig,
     observations: Sequence[PeakObservation],
     fit_options: FitOptions | None = None,
+    *,
+    device: str | None = None,
 ) -> FitResult:
     """Estimate Wyckoff y and scale factor S from observed peak intensities.
 
@@ -74,6 +79,9 @@ def run_discrete_peak_fit(
     ``peak_height`` as an equal-width proxy of model peak intensity (same
     objective as ``peak_area`` — see ``FitOptions``).
     """
+    if device is not None:
+        with gpu.device_context(device):
+            return run_discrete_peak_fit(config, observations, fit_options)
     options = fit_options if fit_options is not None else FitOptions()
     matched = list(
         validate_discrete_peak_fit_observations(config, observations, options)
@@ -130,11 +138,19 @@ def run_discrete_peak_fit(
     weights = [item.weight for item in included]
     i_obs = [item.observation.I_obs for item in included]
 
-    grid_scan: list[GridScanPoint] = []
-    for grid_index, y_value in enumerate(y_grid):
-        i_model = model_matrix[grid_index]
-        scale_s, chi2 = _closed_form_scale_and_chi2(i_obs, i_model, weights)
-        grid_scan.append(GridScanPoint(y=y_value, scale_s=scale_s, chi2=chi2))
+    scale_arr, chi2_arr = gpu.evaluate_fit_chi2_grid(
+        np.asarray(model_matrix, dtype=np.float64),
+        i_obs,
+        weights,
+    )
+    grid_scan = [
+        GridScanPoint(
+            y=y_value,
+            scale_s=float(scale_arr[grid_index]),
+            chi2=float(chi2_arr[grid_index]),
+        )
+        for grid_index, y_value in enumerate(y_grid)
+    ]
 
     all_local_minima = _local_minimum_candidates(grid_scan, None)
     best_grid_index = min(range(len(grid_scan)), key=lambda i: grid_scan[i].chi2)
@@ -618,15 +634,44 @@ def _model_intensity_matrix(
     y_grid: Sequence[float],
     options: FitOptions,
 ) -> tuple[list[list[float]], list[bool]]:
-    matrix: list[list[float]] = []
-    max_abs: list[float] = [0.0] * len(included)
     for y_value in y_grid:
-        row = _model_intensities_at_y(geometry, included, y_value)
-        matrix.append(row)
-        for index, value in enumerate(row):
-            max_abs[index] = max(max_abs[index], abs(value))
-    vanishing = [value <= options.model_zero_tol for value in max_abs]
-    return matrix, vanishing
+        validate_y(y_value)
+    if not included or not y_grid:
+        return [[] for _ in y_grid], [True for _ in included]
+    hkls: list[tuple[int, int, int]] = []
+    ffs: list[float] = []
+    factors: list[float] = []
+    present: list[bool] = []
+    for item in included:
+        obs = item.observation
+        key = (item.line_id, abs(obs.h), abs(obs.k), abs(obs.l))
+        peak = geometry.get(key)
+        if peak is None:
+            hkls.append((0, 0, 0))
+            ffs.append(0.0)
+            factors.append(0.0)
+            present.append(False)
+        else:
+            hkls.append((peak.h, peak.k, peak.l))
+            ffs.append(peak.form_factor)
+            factors.append(
+                peak.applied_multiplicity
+                * peak.applied_lp
+                * peak.applied_volume_factor
+                * peak.line_weight
+            )
+            present.append(True)
+    _re, _im, f2_mat = gpu.evaluate_cmcm_4c_batch(
+        hkls,
+        y_grid,
+        np.asarray(ffs, dtype=np.float64),
+    )
+    present_mask = np.asarray(present, dtype=bool)[np.newaxis, :]
+    factor_arr = np.asarray(factors, dtype=np.float64)[np.newaxis, :]
+    model_mat = np.where(present_mask, np.maximum(f2_mat * factor_arr, 0.0), 0.0)
+    max_abs = np.max(np.abs(model_mat), axis=0)
+    vanishing = [bool(val <= options.model_zero_tol) for val in max_abs]
+    return model_mat.tolist(), vanishing
 
 
 def _model_intensities_at_y(
