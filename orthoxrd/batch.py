@@ -26,7 +26,6 @@ from orthoxrd.powder import (
     calculate_reflections,
     energy_kev_to_wavelength_a,
 )
-from orthoxrd.profiles import calculate_spectrum_arrays
 from orthoxrd.structure_factor import (
     normalized_shuffle_from_y,
     signed_shuffle_from_y,
@@ -70,28 +69,7 @@ def generate_sweep(
     if peak_count > MAX_PEAK_ROWS:
         raise ValueError("sweep exceeds the 1,000,000 peak-row limit")
 
-    x_grid = np.linspace(
-        base.two_theta_min,
-        base.two_theta_max,
-        base.spectrum_points,
-        dtype=np.float64,
-    )
-    n_steps = len(steps)
-    max_peaks = max((len(peaks) for peaks in peaks_per_step), default=0)
-    centers_2d = np.zeros((n_steps, max_peaks), dtype=np.float64)
-    weights_2d = np.zeros((n_steps, max_peaks), dtype=np.float64)
-    for s_idx, peaks in enumerate(peaks_per_step):
-        for p_idx, peak in enumerate(peaks):
-            centers_2d[s_idx, p_idx] = peak.reflection.two_theta_deg
-            weights_2d[s_idx, p_idx] = peak.reflection.intensity_model
-    spectra_2d = gpu.synthesize_spectra_batch(
-        x_grid,
-        centers_2d,
-        weights_2d,
-        fwhm_deg=base.fwhm_deg,
-        profile_kind=base.profile_kind,
-        pseudo_voigt_eta=base.pseudo_voigt_eta,
-    )
+    x_grid, spectra_2d = _synthesize_step_spectra(base, peaks_per_step)
     step_results: list[StepResult] = []
     for s_idx, (step, peaks) in enumerate(zip(steps, peaks_per_step, strict=True)):
         model_row = spectra_2d[s_idx].copy()
@@ -188,27 +166,33 @@ def _range_step(config: SweepConfig, index: int, value: float) -> SweepStep:
     )
 
 
-def _calculate_step(base: SimulationConfig, step: SweepStep) -> StepResult:
-    peaks = _calculate_peaks(base, step)
-    model_reflections = tuple(
-        replace(peak.reflection, intensity_scaled=peak.reflection.intensity_model) for peak in peaks
+def _synthesize_step_spectra(
+    base: SimulationConfig,
+    peaks_per_step: tuple[tuple[BatchPeak, ...], ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    x_grid = np.linspace(
+        base.two_theta_min,
+        base.two_theta_max,
+        base.spectrum_points,
+        dtype=np.float64,
     )
-    arrays = calculate_spectrum_arrays(
-        model_reflections,
-        two_theta_min=base.two_theta_min,
-        two_theta_max=base.two_theta_max,
-        points=base.spectrum_points,
+    n_steps = len(peaks_per_step)
+    max_peaks = max((len(peaks) for peaks in peaks_per_step), default=0)
+    centers_2d = np.zeros((n_steps, max_peaks), dtype=np.float64)
+    weights_2d = np.zeros((n_steps, max_peaks), dtype=np.float64)
+    for s_idx, peaks in enumerate(peaks_per_step):
+        for p_idx, peak in enumerate(peaks):
+            centers_2d[s_idx, p_idx] = peak.reflection.two_theta_deg
+            weights_2d[s_idx, p_idx] = peak.reflection.intensity_model
+    spectra_2d = gpu.synthesize_spectra_batch(
+        x_grid,
+        centers_2d,
+        weights_2d,
         fwhm_deg=base.fwhm_deg,
         profile_kind=base.profile_kind,
         pseudo_voigt_eta=base.pseudo_voigt_eta,
     )
-    return StepResult(
-        step=step,
-        peaks=peaks,
-        two_theta_deg=arrays.two_theta_deg,
-        intensity_model=arrays.intensity_model,
-        intensity_rel_local=arrays.intensity_rel_local,
-    )
+    return x_grid, spectra_2d
 
 
 def _calculate_peaks(
@@ -363,33 +347,15 @@ def generate_2d_parameter_grid(
             idx += 1
 
     peaks_per_state = tuple(_calculate_peaks(base, st) for st in steps)
-    x_grid = np.linspace(
-        base.two_theta_min,
-        base.two_theta_max,
-        base.spectrum_points,
-        dtype=np.float64,
-    )
-    max_peaks = max((len(p) for p in peaks_per_state), default=0)
-    centers_2d = np.zeros((total_states, max_peaks), dtype=np.float64)
-    weights_2d = np.zeros((total_states, max_peaks), dtype=np.float64)
-    for s_idx, peaks in enumerate(peaks_per_state):
-        for p_idx, pk in enumerate(peaks):
-            centers_2d[s_idx, p_idx] = pk.reflection.two_theta_deg
-            weights_2d[s_idx, p_idx] = pk.reflection.intensity_model
-
-    spectra_flat = gpu.synthesize_spectra_batch(
-        x_grid,
-        centers_2d,
-        weights_2d,
-        fwhm_deg=base.fwhm_deg,
-        profile_kind=base.profile_kind,
-        pseudo_voigt_eta=base.pseudo_voigt_eta,
-    )
+    x_grid, spectra_flat = _synthesize_step_spectra(base, peaks_per_state)
 
     n_tracked = len(config.tracked_hkls)
     f2_map = np.zeros((total_states, n_tracked), dtype=np.float64)
     tt_map = np.full((total_states, n_tracked), np.nan, dtype=np.float64)
     if n_tracked > 0:
+        for h_val, k_val, l_val in config.tracked_hkls:
+            if h_val == 0 and k_val == 0 and l_val == 0:
+                raise ValueError("000 is not a valid reflection")
         tracked_arr = np.asarray(config.tracked_hkls, dtype=np.int32)
         hf = tracked_arr[:, 0].astype(np.float64)[np.newaxis, :]
         kf = tracked_arr[:, 1].astype(np.float64)[np.newaxis, :]

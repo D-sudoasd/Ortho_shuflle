@@ -27,13 +27,17 @@ from orthoxrd.scattering import normalize_composition
 
 DEFAULT_ENV_DEVICE = "ORTHOXRD_DEVICE"
 DEFAULT_ENV_GPU_FLAG = "ORTHOXRD_GPU"
+DEFAULT_ENV_SYNRAD_GPU = "SYNRAD_GPU"
 NVIDIA_VENDOR_ID = 0x10DE
 _MAX_VRAM_FRACTION = 0.60
 _MAX_CHUNK_BYTES = 1536 * 1024 * 1024
 _DEFAULT_VRAM_BYTES = 1536 * 1024 * 1024
+_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_VALID_PROFILE_KINDS = frozenset({"gaussian", "lorentzian", "pseudo_voigt"})
 
 _thread_state = threading.local()
 _init_lock = threading.Lock()
+_opencl_exec_lock = threading.RLock()
 _cupy_state: dict[str, Any] | None = None
 _opencl_state: dict[str, Any] | None = None
 
@@ -70,12 +74,21 @@ def _normalize_requested_device(device: str | None = None) -> str:
         else:
             env_dev = os.environ.get(DEFAULT_ENV_DEVICE, "").strip().lower()
             env_flag = os.environ.get(DEFAULT_ENV_GPU_FLAG, "").strip().lower()
+            env_synrad = os.environ.get(DEFAULT_ENV_SYNRAD_GPU, "").strip().lower()
             if env_dev:
                 token = env_dev
             elif env_flag in {"0", "false", "no", "off", "cpu"}:
                 token = "cpu"
             elif env_flag in {"1", "true", "yes", "on", "gpu", "auto"}:
                 token = "auto"
+            elif env_flag:
+                token = env_flag
+            elif env_synrad in {"0", "false", "no", "off", "cpu"}:
+                token = "cpu"
+            elif env_synrad in {"1", "true", "yes", "on", "gpu", "auto"}:
+                token = "auto"
+            elif env_synrad:
+                token = env_synrad
             else:
                 token = "auto"
     if token in {"", "auto", "default"}:
@@ -87,7 +100,7 @@ def _normalize_requested_device(device: str | None = None) -> str:
     if token in {"cpu", "numpy", "none", "off", "0", "false"}:
         return "cpu"
     raise ValueError(
-        f"Unsupported compute device {device!r}; expected auto, cuda, opencl, or cpu"
+        f"Unsupported compute device {token!r}; expected auto, cuda, opencl, or cpu"
     )
 
 
@@ -284,6 +297,10 @@ __kernel void eval_powder_spectra_f64(
     const int frame_idx = gid / n_points;
     const int pt_idx = gid % n_points;
     const double x = x_grid[pt_idx];
+    if (isnan(x)) {
+        out_spectra[gid] = x;
+        return;
+    }
     const int base_off = frame_idx * n_peaks;
     const double cutoff = 20.0 * fwhm_deg;
     const double one_minus_eta = 1.0 - eta;
@@ -291,11 +308,11 @@ __kernel void eval_powder_spectra_f64(
 
     for (int k = 0; k < n_peaks; ++k) {
         const double w = weights_2d[base_off + k];
-        if (w <= 0.0) {
+        if (!(w > 0.0)) {
             continue;
         }
         const double delta = x - centers_2d[base_off + k];
-        if (fabs(delta) > cutoff) {
+        if (!(fabs(delta) <= cutoff)) {
             continue;
         }
         double prof = 0.0;
@@ -504,6 +521,44 @@ def prepare_composition_params(
     )
 
 
+def _coerce_hkls_int32(
+    hkls: NDArray[np.int32] | Sequence[tuple[int, int, int]],
+) -> NDArray[np.int32]:
+    arr = np.asarray(hkls, dtype=np.int32)
+    if arr.size == 0:
+        if arr.ndim == 2 and arr.shape[1] not in (0, 3):
+            raise ValueError(f"hkls must have shape (M, 3), got {arr.shape}")
+        if arr.ndim > 2:
+            raise ValueError(f"hkls must be 1D or 2D with 3 columns, got {arr.shape}")
+        return np.zeros((0, 3), dtype=np.int32)
+    if arr.ndim == 1:
+        if arr.shape[0] != 3:
+            raise ValueError(f"1D hkls must have length 3, got {arr.shape[0]}")
+        return np.ascontiguousarray(arr.reshape(1, 3), dtype=np.int32)
+    if arr.ndim != 2 or arr.shape[1] != 3:
+        raise ValueError(f"hkls must have shape (M, 3), got {arr.shape}")
+    return np.ascontiguousarray(arr, dtype=np.int32)
+
+
+def _composition_form_factors_xp(
+    xp: Any,
+    s_flat: NDArray[np.float64],
+    fracs: NDArray[np.float64],
+    zs: NDArray[np.float64],
+    ca: NDArray[np.float64],
+    cb: NDArray[np.float64],
+) -> Any:
+    s2 = xp.asarray(s_flat, dtype=xp.float64) ** 2
+    fr = xp.asarray(fracs, dtype=xp.float64)
+    z = xp.asarray(zs, dtype=xp.float64)
+    ca_d = xp.asarray(ca, dtype=xp.float64)
+    cb_d = xp.asarray(cb, dtype=xp.float64)
+    exp_d = xp.exp(-s2[:, None, None] * cb_d[None, :, :])
+    sum_ab = xp.sum(ca_d[None, :, :] * exp_d, axis=2)
+    f_elem = z[None, :] - SCATTERING_FACTOR_COEFFICIENT * s2[:, None] * sum_ab
+    return f_elem @ fr
+
+
 def evaluate_composition_form_factors(
     composition: Sequence[ElementFraction],
     s_values: NDArray[np.float64],
@@ -534,24 +589,14 @@ def evaluate_composition_form_factors(
         cu = _init_cupy()
         try:
             with _cp.cuda.Device(int(cu["device_index"])):
-                s2_d = _cp.asarray(s_flat, dtype=_cp.float64) ** 2
-                fr_d = _cp.asarray(fracs, dtype=_cp.float64)
-                z_d = _cp.asarray(zs, dtype=_cp.float64)
-                ca_d = _cp.asarray(ca, dtype=_cp.float64)
-                cb_d = _cp.asarray(cb, dtype=_cp.float64)
-                exp_d = _cp.exp(-s2_d[:, None, None] * cb_d[None, :, :])
-                sum_ab = _cp.sum(ca_d[None, :, :] * exp_d, axis=2)
-                f_elem = z_d[None, :] - SCATTERING_FACTOR_COEFFICIENT * s2_d[:, None] * sum_ab
-                out = _cp.asnumpy(f_elem @ fr_d)
+                out = _cp.asnumpy(_composition_form_factors_xp(_cp, s_flat, fracs, zs, ca, cb))
                 return out.reshape(orig_shape)
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
-    s2 = s_flat * s_flat
-    exp_terms = np.exp(-s2[:, np.newaxis, np.newaxis] * cb[np.newaxis, :, :])
-    sum_ab_cpu = np.sum(ca[np.newaxis, :, :] * exp_terms, axis=2)
-    f_elem_cpu = zs[np.newaxis, :] - SCATTERING_FACTOR_COEFFICIENT * s2[:, np.newaxis] * sum_ab_cpu
-    return (f_elem_cpu @ fracs).reshape(orig_shape)
+    return _composition_form_factors_xp(np, s_flat, fracs, zs, ca, cb).reshape(orig_shape)
 
 
 def _cmcm_4c_cpu(
@@ -583,8 +628,11 @@ def evaluate_cmcm_4c_batch(
     device: str | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """Evaluate Cmcm 4c (re, im, F^2) across (N_states, M_hkl) in float64."""
-    hkls_arr = np.ascontiguousarray(hkls, dtype=np.int32).reshape(-1, 3)
-    y_arr = np.ascontiguousarray(y_values, dtype=np.float64).reshape(-1)
+    hkls_arr = _coerce_hkls_int32(hkls)
+    y_raw = np.asarray(y_values, dtype=np.float64)
+    if y_raw.ndim > 1:
+        raise ValueError(f"y_values must be 1D, got shape {y_raw.shape}")
+    y_arr = np.ascontiguousarray(y_raw.reshape(-1), dtype=np.float64)
     n_states = y_arr.shape[0]
     n_hkl = hkls_arr.shape[0]
     if n_states == 0 or n_hkl == 0:
@@ -594,10 +642,18 @@ def evaluate_cmcm_4c_batch(
     ff_arr = np.asarray(form_factors, dtype=np.float64)
     if ff_arr.ndim == 0:
         ff_2d = np.full((n_states, n_hkl), float(ff_arr), dtype=np.float64)
-    elif ff_arr.ndim == 1 and ff_arr.shape[0] == n_hkl:
+    elif ff_arr.ndim == 1:
+        if ff_arr.shape[0] != n_hkl:
+            raise ValueError(
+                f"1D form_factors length ({ff_arr.shape[0]}) must match hkls length ({n_hkl})"
+            )
         ff_2d = np.ascontiguousarray(np.broadcast_to(ff_arr[np.newaxis, :], (n_states, n_hkl)))
+    elif ff_arr.ndim == 2 and ff_arr.shape == (n_states, n_hkl):
+        ff_2d = np.ascontiguousarray(ff_arr, dtype=np.float64)
     else:
-        ff_2d = np.ascontiguousarray(ff_arr.reshape(n_states, n_hkl), dtype=np.float64)
+        raise ValueError(
+            f"form_factors must be scalar, ({n_hkl},), or ({n_states}, {n_hkl}); got {ff_arr.shape}"
+        )
 
     info = resolve_backend(device)
     total_evals = n_states * n_hkl
@@ -639,6 +695,8 @@ def evaluate_cmcm_4c_batch(
                             raise
                         state_chunk //= 2
                 return out_re, out_im, out_f2
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -646,48 +704,65 @@ def evaluate_cmcm_4c_batch(
         cl_info = _init_opencl()
         if cl_info.get("available"):
             try:
-                ctx = cl_info["context"]
-                queue = cl_info["queue"]
-                kern = cl_info["sf_kernel"]
-                mf = _cl.mem_flags
-                hkls_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=hkls_arr)
-                state_chunk = max(
-                    1,
-                    _vram_budget_bytes("opencl") // max(64, n_hkl * 8 * 6),
-                )
-                out_re = np.empty((n_states, n_hkl), dtype=np.float64)
-                out_im = np.empty((n_states, n_hkl), dtype=np.float64)
-                out_f2 = np.empty((n_states, n_hkl), dtype=np.float64)
-                for pos in range(0, n_states, state_chunk):
-                    end = min(n_states, pos + state_chunk)
-                    count = (end - pos) * n_hkl
-                    y_sub = np.ascontiguousarray(y_arr[pos:end], dtype=np.float64)
-                    ff_sub = np.ascontiguousarray(ff_2d[pos:end], dtype=np.float64)
-                    y_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_sub)
-                    ff_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ff_sub)
-                    re_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
-                    im_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
-                    f2_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
-                    kern(
-                        queue,
-                        (count,),
-                        None,
-                        hkls_b,
-                        y_b,
-                        ff_b,
-                        np.int32(n_hkl),
-                        re_b,
-                        im_b,
-                        f2_b,
+                with _opencl_exec_lock:
+                    ctx = cl_info["context"]
+                    queue = cl_info["queue"]
+                    kern = cl_info["sf_kernel"]
+                    mf = _cl.mem_flags
+                    hkls_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=hkls_arr)
+                    state_chunk = max(
+                        1,
+                        _vram_budget_bytes("opencl") // max(64, n_hkl * 8 * 6),
                     )
-                    _cl.enqueue_copy(queue, out_re[pos:end], re_b)
-                    _cl.enqueue_copy(queue, out_im[pos:end], im_b)
-                    _cl.enqueue_copy(queue, out_f2[pos:end], f2_b).wait()
-                return out_re, out_im, out_f2
+                    out_re = np.empty((n_states, n_hkl), dtype=np.float64)
+                    out_im = np.empty((n_states, n_hkl), dtype=np.float64)
+                    out_f2 = np.empty((n_states, n_hkl), dtype=np.float64)
+                    for pos in range(0, n_states, state_chunk):
+                        end = min(n_states, pos + state_chunk)
+                        count = (end - pos) * n_hkl
+                        y_sub = np.ascontiguousarray(y_arr[pos:end], dtype=np.float64)
+                        ff_sub = np.ascontiguousarray(ff_2d[pos:end], dtype=np.float64)
+                        y_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_sub)
+                        ff_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ff_sub)
+                        re_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
+                        im_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
+                        f2_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
+                        kern(
+                            queue,
+                            (count,),
+                            None,
+                            hkls_b,
+                            y_b,
+                            ff_b,
+                            np.int32(n_hkl),
+                            re_b,
+                            im_b,
+                            f2_b,
+                        )
+                        _cl.enqueue_copy(queue, out_re[pos:end], re_b)
+                        _cl.enqueue_copy(queue, out_im[pos:end], im_b)
+                        _cl.enqueue_copy(queue, out_f2[pos:end], f2_b).wait()
+                    return out_re, out_im, out_f2
+            except _VALIDATION_ERRORS:
+                raise
             except Exception:
                 pass
 
     return _cmcm_4c_cpu(hkls_arr, y_arr, ff_2d)
+
+
+def _unit_f2_xp(
+    xp: Any,
+    hkls_arr: NDArray[np.int32],
+    y_arr: NDArray[np.float64],
+    allowed: NDArray[np.bool_],
+) -> Any:
+    k_d = xp.asarray(hkls_arr[:, 1], dtype=xp.float64)[:, None]
+    l_d = xp.asarray(hkls_arr[:, 2], dtype=xp.float64)[:, None]
+    y_d = xp.asarray(y_arr, dtype=xp.float64)[None, :]
+    allow_d = xp.asarray(allowed)[:, None]
+    angle = 2.0 * math.pi * k_d * y_d - 0.5 * math.pi * l_d
+    return xp.where(allow_d, 16.0 * (xp.cos(angle) ** 2), 0.0)
 
 
 def evaluate_unit_f2_grid(
@@ -697,8 +772,11 @@ def evaluate_unit_f2_grid(
     device: str | None = None,
 ) -> NDArray[np.float64]:
     """Evaluate analytic unit F^2 across (M_hkl, N_y) in float64 on GPU or CPU."""
-    hkls_arr = np.ascontiguousarray(hkls, dtype=np.int32).reshape(-1, 3)
-    y_arr = np.ascontiguousarray(y_values, dtype=np.float64).reshape(-1)
+    hkls_arr = _coerce_hkls_int32(hkls)
+    y_raw = np.asarray(y_values, dtype=np.float64)
+    if y_raw.ndim > 1:
+        raise ValueError(f"y_values must be 1D, got shape {y_raw.shape}")
+    y_arr = np.ascontiguousarray(y_raw.reshape(-1), dtype=np.float64)
     if hkls_arr.shape[0] == 0 or y_arr.shape[0] == 0:
         return np.zeros((hkls_arr.shape[0], y_arr.shape[0]), dtype=np.float64)
 
@@ -708,21 +786,42 @@ def evaluate_unit_f2_grid(
         cu = _init_cupy()
         try:
             with _cp.cuda.Device(int(cu["device_index"])):
-                k_d = _cp.asarray(hkls_arr[:, 1], dtype=_cp.float64)[:, None]
-                l_d = _cp.asarray(hkls_arr[:, 2], dtype=_cp.float64)[:, None]
-                y_d = _cp.asarray(y_arr, dtype=_cp.float64)[None, :]
-                allow_d = _cp.asarray(allowed)[:, None]
-                angle = 2.0 * math.pi * k_d * y_d - 0.5 * math.pi * l_d
-                val = _cp.where(allow_d, 16.0 * (_cp.cos(angle) ** 2), 0.0)
-                return _cp.asnumpy(val)
+                return _cp.asnumpy(_unit_f2_xp(_cp, hkls_arr, y_arr, allowed))
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
-    k = hkls_arr[:, 1].astype(np.float64)[:, np.newaxis]
-    l = hkls_arr[:, 2].astype(np.float64)[:, np.newaxis]
-    y = y_arr[np.newaxis, :]
-    angle_cpu = 2.0 * math.pi * k * y - 0.5 * math.pi * l
-    return np.where(allowed[:, np.newaxis], 16.0 * (np.cos(angle_cpu) ** 2), 0.0)
+    return _unit_f2_xp(np, hkls_arr, y_arr, allowed)
+
+
+def _spectra_chunk_xp(
+    xp: Any,
+    x_d: Any,
+    c_d: Any,
+    w_d: Any,
+    cutoff: float,
+    sigma: float,
+    gamma: float,
+    kind_code: int,
+    pseudo_voigt_eta: float,
+) -> Any:
+    delta = x_d[None, None, :] - c_d
+    mask = (w_d > 0.0) & (xp.abs(delta) <= cutoff)
+    if kind_code == 0:
+        prof = xp.where(mask, xp.exp(-0.5 * (delta / sigma) ** 2), 0.0)
+    elif kind_code == 1:
+        prof = xp.where(mask, 1.0 / (1.0 + (delta / gamma) ** 2), 0.0)
+    else:
+        g = xp.exp(-0.5 * (delta / sigma) ** 2)
+        lor = 1.0 / (1.0 + (delta / gamma) ** 2)
+        prof = xp.where(
+            mask,
+            pseudo_voigt_eta * lor + (1.0 - pseudo_voigt_eta) * g,
+            0.0,
+        )
+    summed = xp.sum(w_d * prof, axis=1)
+    return xp.where(xp.isnan(x_d)[None, :], xp.nan, summed)
 
 
 def _spectra_cpu(
@@ -730,13 +829,14 @@ def _spectra_cpu(
     centers_2d: NDArray[np.float64],
     weights_2d: NDArray[np.float64],
     fwhm_deg: float,
-    profile_kind: ProfileKind,
+    kind_code: int,
     pseudo_voigt_eta: float,
 ) -> NDArray[np.float64]:
     n_frames, n_peaks = weights_2d.shape
     n_points = x_grid.shape[0]
     if n_peaks == 0:
-        return np.zeros((n_frames, n_points), dtype=np.float64)
+        out_empty = np.zeros((n_frames, n_points), dtype=np.float64)
+        return np.where(np.isnan(x_grid)[np.newaxis, :], np.nan, out_empty)
     cutoff = 20.0 * fwhm_deg
     sigma = fwhm_deg / (2.0 * math.sqrt(2.0 * math.log(2.0)))
     gamma = fwhm_deg / 2.0
@@ -744,23 +844,17 @@ def _spectra_cpu(
     frame_chunk = max(1, (64 * 1024 * 1024) // max(16, n_peaks * n_points * 8))
     for f0 in range(0, n_frames, frame_chunk):
         f1 = min(n_frames, f0 + frame_chunk)
-        c_sub = centers_2d[f0:f1, :, np.newaxis]
-        w_sub = weights_2d[f0:f1, :, np.newaxis]
-        delta = x_grid[np.newaxis, np.newaxis, :] - c_sub
-        mask = (w_sub > 0.0) & (np.abs(delta) <= cutoff)
-        if profile_kind == "gaussian":
-            prof = np.where(mask, np.exp(-0.5 * (delta / sigma) ** 2), 0.0)
-        elif profile_kind == "lorentzian":
-            prof = np.where(mask, 1.0 / (1.0 + (delta / gamma) ** 2), 0.0)
-        else:
-            g = np.exp(-0.5 * (delta / sigma) ** 2)
-            lor = 1.0 / (1.0 + (delta / gamma) ** 2)
-            prof = np.where(
-                mask,
-                pseudo_voigt_eta * lor + (1.0 - pseudo_voigt_eta) * g,
-                0.0,
-            )
-        out[f0:f1] = np.sum(w_sub * prof, axis=1)
+        out[f0:f1] = _spectra_chunk_xp(
+            np,
+            x_grid,
+            centers_2d[f0:f1, :, np.newaxis],
+            weights_2d[f0:f1, :, np.newaxis],
+            cutoff,
+            sigma,
+            gamma,
+            kind_code,
+            pseudo_voigt_eta,
+        )
     return out
 
 
@@ -775,23 +869,32 @@ def synthesize_spectra_batch(
     device: str | None = None,
 ) -> NDArray[np.float64]:
     """Synthesize (N_frames, N_points) powder patterns in float64 on GPU or CPU."""
-    if fwhm_deg <= 0:
+    if not math.isfinite(fwhm_deg) or fwhm_deg <= 0:
         raise ValueError("FWHM must be positive")
-    if profile_kind == "pseudo_voigt" and (pseudo_voigt_eta < 0 or pseudo_voigt_eta > 1):
+    if profile_kind not in _VALID_PROFILE_KINDS:
+        raise ValueError(f"Unsupported profile_kind {profile_kind!r}")
+    if profile_kind == "pseudo_voigt" and (
+        not math.isfinite(pseudo_voigt_eta) or pseudo_voigt_eta < 0 or pseudo_voigt_eta > 1
+    ):
         raise ValueError("pseudo-Voigt eta must be between 0 and 1")
 
     x_arr = np.ascontiguousarray(two_theta_grid, dtype=np.float64).reshape(-1)
-    c_arr = np.ascontiguousarray(centers_2d, dtype=np.float64)
-    w_arr = np.ascontiguousarray(weights_2d, dtype=np.float64)
-    squeeze_1d = w_arr.ndim == 1
-    if squeeze_1d:
-        c_arr = c_arr.reshape(1, -1)
-        w_arr = w_arr.reshape(1, -1)
+    c_raw = np.asarray(centers_2d, dtype=np.float64)
+    w_raw = np.asarray(weights_2d, dtype=np.float64)
+    if w_raw.ndim not in (1, 2) or c_raw.shape != w_raw.shape:
+        raise ValueError(
+            f"centers_2d {c_raw.shape} and weights_2d {w_raw.shape} must have matching 1D/2D shapes"
+        )
+    squeeze_1d = w_raw.ndim == 1
+    c_arr = np.ascontiguousarray(c_raw.reshape(1, -1) if squeeze_1d else c_raw, dtype=np.float64)
+    w_arr = np.ascontiguousarray(w_raw.reshape(1, -1) if squeeze_1d else w_raw, dtype=np.float64)
 
     n_frames, n_peaks = w_arr.shape
     n_points = x_arr.shape[0]
     if n_peaks == 0 or n_frames == 0 or n_points == 0:
         zeros = np.zeros((n_frames, n_points), dtype=np.float64)
+        if n_frames > 0 and n_points > 0:
+            zeros = np.where(np.isnan(x_arr)[np.newaxis, :], np.nan, zeros)
         return zeros[0] if squeeze_1d else zeros
 
     sigma = fwhm_deg / (2.0 * math.sqrt(2.0 * math.log(2.0)))
@@ -815,27 +918,26 @@ def synthesize_spectra_batch(
                         end = min(n_frames, pos + frame_chunk)
                         c_d = _cp.asarray(c_arr[pos:end], dtype=_cp.float64)[:, :, None]
                         w_d = _cp.asarray(w_arr[pos:end], dtype=_cp.float64)[:, :, None]
-                        delta = x_d[None, None, :] - c_d
-                        mask = (w_d > 0.0) & (_cp.abs(delta) <= cutoff)
-                        if kind_code == 0:
-                            prof = _cp.where(mask, _cp.exp(-0.5 * (delta / sigma) ** 2), 0.0)
-                        elif kind_code == 1:
-                            prof = _cp.where(mask, 1.0 / (1.0 + (delta / gamma) ** 2), 0.0)
-                        else:
-                            g = _cp.exp(-0.5 * (delta / sigma) ** 2)
-                            lor = 1.0 / (1.0 + (delta / gamma) ** 2)
-                            prof = _cp.where(
-                                mask,
-                                pseudo_voigt_eta * lor + (1.0 - pseudo_voigt_eta) * g,
-                                0.0,
-                            )
-                        out[pos:end] = _cp.asnumpy(_cp.sum(w_d * prof, axis=1))
+                        chunk_d = _spectra_chunk_xp(
+                            _cp,
+                            x_d,
+                            c_d,
+                            w_d,
+                            cutoff,
+                            sigma,
+                            gamma,
+                            kind_code,
+                            pseudo_voigt_eta,
+                        )
+                        out[pos:end] = _cp.asnumpy(chunk_d)
                         pos = end
                     except MemoryError:
                         if frame_chunk <= 1:
                             raise
                         frame_chunk //= 2
                 return out[0] if squeeze_1d else out
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -843,50 +945,71 @@ def synthesize_spectra_batch(
         cl_info = _init_opencl()
         if cl_info.get("available"):
             try:
-                ctx = cl_info["context"]
-                queue = cl_info["queue"]
-                kern = cl_info["spec_kernel"]
-                mf = _cl.mem_flags
-                x_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
-                frame_chunk = max(
-                    1,
-                    _vram_budget_bytes("opencl") // max(64, (n_points + n_peaks * 2) * 8),
-                )
-                out = np.empty((n_frames, n_points), dtype=np.float64)
-                for pos in range(0, n_frames, frame_chunk):
-                    end = min(n_frames, pos + frame_chunk)
-                    b_count = end - pos
-                    total_items = b_count * n_points
-                    c_sub = np.ascontiguousarray(c_arr[pos:end], dtype=np.float64)
-                    w_sub = np.ascontiguousarray(w_arr[pos:end], dtype=np.float64)
-                    c_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_sub)
-                    w_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=w_sub)
-                    out_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=total_items * 8)
-                    kern(
-                        queue,
-                        (total_items,),
-                        None,
-                        x_b,
-                        c_b,
-                        w_b,
-                        np.int32(n_points),
-                        np.int32(n_peaks),
-                        np.float64(fwhm_deg),
-                        np.float64(1.0 / sigma),
-                        np.float64(1.0 / gamma),
-                        np.int32(kind_code),
-                        np.float64(pseudo_voigt_eta),
-                        out_b,
+                with _opencl_exec_lock:
+                    ctx = cl_info["context"]
+                    queue = cl_info["queue"]
+                    kern = cl_info["spec_kernel"]
+                    mf = _cl.mem_flags
+                    x_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
+                    frame_chunk = max(
+                        1,
+                        _vram_budget_bytes("opencl") // max(64, (n_points + n_peaks * 2) * 8),
                     )
-                    _cl.enqueue_copy(queue, out[pos:end], out_b).wait()
-                return out[0] if squeeze_1d else out
+                    out = np.empty((n_frames, n_points), dtype=np.float64)
+                    for pos in range(0, n_frames, frame_chunk):
+                        end = min(n_frames, pos + frame_chunk)
+                        b_count = end - pos
+                        total_items = b_count * n_points
+                        c_sub = np.ascontiguousarray(c_arr[pos:end], dtype=np.float64)
+                        w_sub = np.ascontiguousarray(w_arr[pos:end], dtype=np.float64)
+                        c_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_sub)
+                        w_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=w_sub)
+                        out_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=total_items * 8)
+                        kern(
+                            queue,
+                            (total_items,),
+                            None,
+                            x_b,
+                            c_b,
+                            w_b,
+                            np.int32(n_points),
+                            np.int32(n_peaks),
+                            np.float64(fwhm_deg),
+                            np.float64(1.0 / sigma),
+                            np.float64(1.0 / gamma),
+                            np.int32(kind_code),
+                            np.float64(pseudo_voigt_eta),
+                            out_b,
+                        )
+                        _cl.enqueue_copy(queue, out[pos:end], out_b).wait()
+                    return out[0] if squeeze_1d else out
+            except _VALIDATION_ERRORS:
+                raise
             except Exception:
                 pass
 
     out_cpu = _spectra_cpu(
-        x_arr, c_arr, w_arr, fwhm_deg, profile_kind, pseudo_voigt_eta
+        x_arr, c_arr, w_arr, fwhm_deg, kind_code, pseudo_voigt_eta
     )
     return out_cpu[0] if squeeze_1d else out_cpu
+
+
+def _fit_chi2_xp(
+    xp: Any,
+    m_arr: NDArray[np.float64],
+    obs_arr: NDArray[np.float64],
+    w_arr: NDArray[np.float64],
+) -> tuple[Any, Any]:
+    m_d = xp.asarray(m_arr, dtype=xp.float64)
+    o_d = xp.asarray(obs_arr, dtype=xp.float64)[None, :]
+    w_d = xp.asarray(w_arr, dtype=xp.float64)[None, :]
+    num = xp.sum(w_d * o_d * m_d, axis=1)
+    den = xp.sum(w_d * m_d * m_d, axis=1)
+    scale_d = xp.where(den > 0.0, num / xp.where(den > 0.0, den, 1.0), 0.0)
+    scale_d = xp.maximum(scale_d, 0.0)
+    res = o_d - scale_d[:, None] * m_d
+    chi2_d = xp.sum(w_d * res * res, axis=1)
+    return scale_d, chi2_d
 
 
 def evaluate_fit_chi2_grid(
@@ -900,6 +1023,12 @@ def evaluate_fit_chi2_grid(
     m_arr = np.ascontiguousarray(model_matrix, dtype=np.float64)
     obs_arr = np.ascontiguousarray(i_obs, dtype=np.float64).reshape(-1)
     w_arr = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
+    if m_arr.ndim != 2:
+        raise ValueError(f"model_matrix must be 2D, got shape {m_arr.shape}")
+    if m_arr.shape[1] != obs_arr.shape[0] or obs_arr.shape[0] != w_arr.shape[0]:
+        raise ValueError(
+            "model_matrix columns, i_obs length, and weights length must match"
+        )
     if m_arr.shape[0] == 0:
         empty = np.zeros((0,), dtype=np.float64)
         return empty, empty.copy()
@@ -909,23 +1038,11 @@ def evaluate_fit_chi2_grid(
         cu = _init_cupy()
         try:
             with _cp.cuda.Device(int(cu["device_index"])):
-                m_d = _cp.asarray(m_arr, dtype=_cp.float64)
-                o_d = _cp.asarray(obs_arr, dtype=_cp.float64)[None, :]
-                w_d = _cp.asarray(w_arr, dtype=_cp.float64)[None, :]
-                num = _cp.sum(w_d * o_d * m_d, axis=1)
-                den = _cp.sum(w_d * m_d * m_d, axis=1)
-                scale_d = _cp.where(den > 0.0, num / den, 0.0)
-                scale_d = _cp.maximum(scale_d, 0.0)
-                res = o_d - scale_d[:, None] * m_d
-                chi2_d = _cp.sum(w_d * res * res, axis=1)
+                scale_d, chi2_d = _fit_chi2_xp(_cp, m_arr, obs_arr, w_arr)
                 return _cp.asnumpy(scale_d), _cp.asnumpy(chi2_d)
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
-    num_cpu = np.sum(w_arr[np.newaxis, :] * obs_arr[np.newaxis, :] * m_arr, axis=1)
-    den_cpu = np.sum(w_arr[np.newaxis, :] * m_arr * m_arr, axis=1)
-    scale_cpu = np.where(den_cpu > 0.0, num_cpu / den_cpu, 0.0)
-    scale_cpu = np.maximum(scale_cpu, 0.0)
-    res_cpu = obs_arr[np.newaxis, :] - scale_cpu[:, np.newaxis] * m_arr
-    chi2_cpu = np.sum(w_arr[np.newaxis, :] * res_cpu * res_cpu, axis=1)
-    return scale_cpu, chi2_cpu
+    return _fit_chi2_xp(np, m_arr, obs_arr, w_arr)

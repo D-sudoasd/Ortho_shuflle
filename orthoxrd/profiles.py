@@ -25,7 +25,7 @@ def profile_value(
     kind: ProfileKind,
     pseudo_voigt_eta: float,
 ) -> float:
-    if fwhm <= 0:
+    if not math.isfinite(fwhm) or fwhm <= 0:
         raise ValueError("FWHM must be positive")
     delta = x_value - center
     if kind == "gaussian":
@@ -34,7 +34,7 @@ def profile_value(
     if kind == "lorentzian":
         gamma = fwhm / 2.0
         return 1.0 / (1.0 + (delta / gamma) ** 2)
-    if pseudo_voigt_eta < 0 or pseudo_voigt_eta > 1:
+    if not math.isfinite(pseudo_voigt_eta) or pseudo_voigt_eta < 0 or pseudo_voigt_eta > 1:
         raise ValueError("pseudo-Voigt eta must be between 0 and 1")
     gaussian = profile_value(x_value, center, fwhm, "gaussian", pseudo_voigt_eta)
     lorentzian = profile_value(x_value, center, fwhm, "lorentzian", pseudo_voigt_eta)
@@ -85,6 +85,12 @@ def calculate_spectrum_arrays(
         raise ValueError("points must be at least 2")
     if two_theta_max <= two_theta_min:
         raise ValueError("two-theta range is invalid")
+    if not math.isfinite(fwhm_deg) or fwhm_deg <= 0:
+        raise ValueError("FWHM must be positive")
+    if profile_kind == "pseudo_voigt" and (
+        not math.isfinite(pseudo_voigt_eta) or pseudo_voigt_eta < 0 or pseudo_voigt_eta > 1
+    ):
+        raise ValueError("pseudo-Voigt eta must be between 0 and 1")
     x_values = np.linspace(two_theta_min, two_theta_max, points, dtype=np.float64)
     if not reflections:
         zeros = np.zeros(points, dtype=np.float64)
