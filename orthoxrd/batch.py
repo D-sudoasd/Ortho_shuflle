@@ -295,10 +295,11 @@ def generate_2d_parameter_grid(
     total_states = config.points1 * config.points2
     if total_states > config.max_states:
         raise ValueError(f"2D grid exceeds max_states ({config.max_states})")
-    for ax, lo, hi in (
+    axes_bounds: tuple[tuple[SweepAxis, float, float], ...] = (
         (config.axis1, config.start1, config.stop1),
         (config.axis2, config.start2, config.stop2),
-    ):
+    )
+    for ax, lo, hi in axes_bounds:
         min_lim, max_lim = _AXIS_LIMITS[ax]
         if not math.isfinite(lo) or not math.isfinite(hi) or hi < lo:
             raise ValueError(f"invalid 2D grid bounds for {ax}")

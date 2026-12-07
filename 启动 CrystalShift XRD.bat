@@ -29,7 +29,7 @@ if errorlevel 1 (
     goto :fail
 )
 echo 使用解释器: %PYTHON_CMD%
-%PYTHON_CMD% -m venv .venv
+%PYTHON_CMD% -m venv --system-site-packages .venv
 if errorlevel 1 (
     echo 错误: 创建虚拟环境失败。
     goto :fail

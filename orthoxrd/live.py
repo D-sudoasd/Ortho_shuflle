@@ -13,9 +13,12 @@ from numpy.typing import NDArray
 from orthoxrd import gpu
 from orthoxrd.batch_models import ShuffleBranch, SweepAxis
 from orthoxrd.config import SimulationConfig, config_hash
-from orthoxrd.models import LatticeParameters, RadiationLine
-from orthoxrd.powder import energy_kev_to_wavelength_a, wavelength_a_to_energy_kev
-from orthoxrd.simulation import SimulationResult, calculate_simulation
+from orthoxrd.models import LatticeParameters, RadiationLine, Reflection
+from orthoxrd.powder import (
+    calculate_reflections,
+    energy_kev_to_wavelength_a,
+    wavelength_a_to_energy_kev,
+)
 from orthoxrd.structure_factor import y_from_shuffle_magnitude
 
 MAX_LIVE_FRAMES: Final = 401
@@ -81,22 +84,61 @@ def generate_live_preview(
             return generate_live_preview(config)
     values, baseline_index = _axis_values(config)
     _validate_size(config, len(values))
-    rows: list[NDArray[np.float64]] = []
+    base = replace(config.base, spectrum_points=config.preview_points)
+    grid = np.linspace(
+        base.two_theta_min,
+        base.two_theta_max,
+        config.preview_points,
+        dtype=np.float64,
+    )
     wavelengths: list[float] = []
     markers: list[tuple[LivePeakMarker, ...]] = []
-    grid: NDArray[np.float64] | None = None
+    centers_per_frame: list[list[float]] = []
+    weights_per_frame: list[list[float]] = []
     for value in values:
-        frame = calculate_simulation(config_for_live_value(config, value))
-        if grid is None:
-            grid = frame.spectrum.two_theta_deg.copy()
-        elif not np.array_equal(grid, frame.spectrum.two_theta_deg):
-            raise LivePreviewError("live frames must share one two-theta grid")
-        rows.append(frame.spectrum.intensity_model.copy())
-        wavelengths.append(frame.config.lines[0].wavelength_a)
-        markers.append(_markers(frame))
-    if grid is None:
-        raise LivePreviewError("live preview requires at least one frame")
-    matrix = np.vstack(rows, dtype=np.float64)
+        frame_config = config_for_live_value(config, value)
+        weighted: list[tuple[Reflection, float]] = []
+        for line in frame_config.lines:
+            reflections = calculate_reflections(
+                lattice=frame_config.lattice,
+                y=frame_config.y,
+                wavelength_a=line.wavelength_a,
+                two_theta_min=frame_config.two_theta_min,
+                two_theta_max=frame_config.two_theta_max,
+                hkl_max=frame_config.hkl_max,
+                scattering_mode=frame_config.scattering_mode,
+                composition=frame_config.composition,
+                include_lorentz_polarization=frame_config.include_lorentz_polarization,
+                include_multiplicity=frame_config.include_multiplicity,
+                include_cell_volume=frame_config.include_cell_volume,
+            )
+            for reflection in reflections:
+                weighted.append((reflection, reflection.intensity_model * line.weight))
+        ordered = sorted(weighted, key=lambda item: item[0].two_theta_deg)
+        centers_per_frame.append([item[0].two_theta_deg for item in ordered])
+        weights_per_frame.append([item[1] for item in ordered])
+        wavelengths.append(frame_config.lines[0].wavelength_a)
+        markers.append(_markers_from_weighted(ordered))
+
+    n_frames = len(values)
+    max_peaks = max((len(centers) for centers in centers_per_frame), default=0)
+    centers_2d = np.zeros((n_frames, max_peaks), dtype=np.float64)
+    weights_2d = np.zeros((n_frames, max_peaks), dtype=np.float64)
+    for frame_idx, (c_list, w_list) in enumerate(
+        zip(centers_per_frame, weights_per_frame, strict=True)
+    ):
+        if c_list:
+            centers_2d[frame_idx, : len(c_list)] = c_list
+            weights_2d[frame_idx, : len(w_list)] = w_list
+
+    matrix = gpu.synthesize_spectra_batch(
+        grid,
+        centers_2d,
+        weights_2d,
+        fwhm_deg=base.fwhm_deg,
+        profile_kind=base.profile_kind,
+        pseudo_voigt_eta=base.pseudo_voigt_eta,
+    )
     local_maxima = np.max(matrix, axis=1, initial=0.0)
     return LivePreviewResult(
         config=config,
@@ -258,20 +300,25 @@ def _scaled_radiation_lines(
     )
 
 
-def _markers(frame: SimulationResult) -> tuple[LivePeakMarker, ...]:
+def _markers_from_weighted(
+    weighted: Sequence[tuple[Reflection, float]],
+) -> tuple[LivePeakMarker, ...]:
+    maximum = max((intensity for _ref, intensity in weighted), default=0.0)
+    if maximum <= 0.0:
+        return ()
     strongest = sorted(
-        frame.peaks,
-        key=lambda peak: peak.reflection.intensity_scaled,
+        weighted,
+        key=lambda item: item[1],
         reverse=True,
     )[:8]
     return tuple(
         LivePeakMarker(
-            hkl=peak.reflection.hkl_label,
-            two_theta_deg=peak.reflection.two_theta_deg,
-            intensity_rel_local=peak.reflection.intensity_scaled,
+            hkl=reflection.hkl_label,
+            two_theta_deg=reflection.two_theta_deg,
+            intensity_rel_local=intensity / maximum * 100.0,
         )
-        for peak in strongest
-        if peak.reflection.intensity_scaled > 0
+        for reflection, intensity in strongest
+        if intensity > 0.0
     )
 
 

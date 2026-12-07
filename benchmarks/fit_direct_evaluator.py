@@ -9,13 +9,22 @@ from __future__ import annotations
 
 import json
 import statistics
+import sys
 import time
+from pathlib import Path
 
-from orthoxrd.config import SimulationConfig
-from orthoxrd.fit import run_discrete_peak_fit, validate_discrete_peak_fit_observations
-from orthoxrd.fit_models import FitOptions, PeakObservation
-from orthoxrd.models import LatticeParameters, RadiationLine
-from orthoxrd.powder import calculate_reflection_for_hkl
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from orthoxrd.config import SimulationConfig  # noqa: E402
+from orthoxrd.fit import (  # noqa: E402
+    run_discrete_peak_fit,
+    validate_discrete_peak_fit_observations,
+)
+from orthoxrd.fit_models import FitOptions, PeakObservation  # noqa: E402
+from orthoxrd.models import LatticeParameters, RadiationLine  # noqa: E402
+from orthoxrd.powder import calculate_reflection_for_hkl  # noqa: E402
 
 
 def _config() -> SimulationConfig:

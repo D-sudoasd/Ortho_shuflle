@@ -23,6 +23,10 @@ dev = [
     "pytest>=8",
     "ruff>=0.9",
 ]
+gpu = [
+    "cupy-cuda13x",
+    "pyopencl",
+]
 
 [tool.setuptools.packages.find]
 include = ["orthoxrd*"]

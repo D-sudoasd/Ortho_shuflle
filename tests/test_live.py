@@ -3,6 +3,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from orthoxrd import gpu
 from orthoxrd.config import SimulationConfig
 from orthoxrd.live import (
     LivePreviewConfig,
@@ -221,3 +222,82 @@ def test_live_energy_signature_tracks_secondary_line_contract() -> None:
     assert live_signature(changed_weight) != live_signature(config)
     assert live_signature(scaled_source) == live_signature(config)
     assert live_signature(renamed_source) == live_signature(config)
+
+
+def test_live_preview_batched_parity_markers_and_zero_peak_across_devices() -> None:
+    base = replace(
+        _config(),
+        lines=(
+            RadiationLine("K-alpha1", 0.4132806614, 2.0),
+            RadiationLine("K-alpha2", 0.4148000000, 1.0),
+        ),
+    )
+    config = LivePreviewConfig(
+        base=base,
+        axis="energy_keV",
+        start=28.0,
+        stop=32.0,
+        step=1.0,
+        preview_points=101,
+    )
+    cpu_preview = generate_live_preview(config, device="cpu")
+    for idx, val in enumerate(cpu_preview.axis_values):
+        expected = calculate_simulation(config_for_live_value(config, float(val)), device="cpu")
+        np.testing.assert_allclose(
+            cpu_preview.intensity_model[idx],
+            expected.spectrum.intensity_model,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        strongest = sorted(
+            expected.peaks,
+            key=lambda pk: pk.reflection.intensity_scaled,
+            reverse=True,
+        )[:8]
+        expected_markers = tuple(
+            (pk.reflection.hkl_label, pk.reflection.two_theta_deg, pk.reflection.intensity_scaled)
+            for pk in strongest
+            if pk.reflection.intensity_scaled > 0
+        )
+        actual_markers = tuple(
+            (mk.hkl, mk.two_theta_deg, mk.intensity_rel_local)
+            for mk in cpu_preview.markers[idx]
+        )
+        assert len(actual_markers) == len(expected_markers)
+        for act, exp in zip(actual_markers, expected_markers, strict=True):
+            assert act[0] == exp[0]
+            assert act[1] == pytest.approx(exp[1], rel=1e-12, abs=1e-12)
+            assert act[2] == pytest.approx(exp[2], rel=1e-12, abs=1e-12)
+
+    status = gpu.gpu_info()
+    for dev in (["auto"] + (["opencl"] if status["opencl_available"] else [])):
+        dev_preview = generate_live_preview(config, device=dev)
+        np.testing.assert_allclose(
+            dev_preview.intensity_model,
+            cpu_preview.intensity_model,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            dev_preview.local_maxima,
+            cpu_preview.local_maxima,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        assert dev_preview.global_maximum == pytest.approx(
+            cpu_preview.global_maximum, rel=1e-12, abs=1e-12
+        )
+        assert dev_preview.baseline_index == cpu_preview.baseline_index
+
+    zero_cfg = LivePreviewConfig(
+        base=replace(_config(), y=0.22, two_theta_min=0.01, two_theta_max=0.05),
+        axis="y",
+        start=0.20,
+        stop=0.24,
+        step=0.02,
+        preview_points=64,
+    )
+    zero_res = generate_live_preview(zero_cfg, device="auto")
+    assert zero_res.intensity_model.shape == (3, 64)
+    np.testing.assert_array_equal(zero_res.intensity_model, np.zeros((3, 64)))
+    assert zero_res.markers == ((), (), ())

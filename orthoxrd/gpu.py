@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import sys
 import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -28,28 +29,105 @@ from orthoxrd.scattering import normalize_composition
 DEFAULT_ENV_DEVICE = "ORTHOXRD_DEVICE"
 DEFAULT_ENV_GPU_FLAG = "ORTHOXRD_GPU"
 DEFAULT_ENV_SYNRAD_GPU = "SYNRAD_GPU"
+DEFAULT_ENV_SILX_OPENCL = "SILX_OPENCL"
+_DISABLE_TOKENS = frozenset({"0", "false", "no", "off", "none", "disable", "disabled", "cpu"})
 NVIDIA_VENDOR_ID = 0x10DE
 _MAX_VRAM_FRACTION = 0.60
 _MAX_CHUNK_BYTES = 1536 * 1024 * 1024
 _DEFAULT_VRAM_BYTES = 1536 * 1024 * 1024
 _VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
 _VALID_PROFILE_KINDS = frozenset({"gaussian", "lorentzian", "pseudo_voigt"})
+# Empirical crossovers on RTX 5060 Ti vs 32T CPU: tiny kernels stay on CPU.
+_FORM_FACTOR_GPU_MIN_ELEMENTS = 8_192
+_CMCM_4C_GPU_MIN_EVALS = 16_384
+_UNIT_F2_GPU_MIN_EVALS = 32_768
+_SPECTRA_GPU_MIN_WORK = 4_096
+_FIT_CHI2_GPU_MIN_ELEMENTS = 32_768
 
 _thread_state = threading.local()
-_init_lock = threading.Lock()
+_init_lock = threading.RLock()
 _opencl_exec_lock = threading.RLock()
 _cupy_state: dict[str, Any] | None = None
 _opencl_state: dict[str, Any] | None = None
+_cp: Any = None
+_cl: Any = None
+_cupy_import_attempted = False
+_opencl_import_attempted = False
 
-try:
-    import cupy as _cp  # type: ignore[import-not-found]
-except Exception:
-    _cp = None
 
-try:
-    import pyopencl as _cl  # type: ignore[import-not-found]
-except Exception:
-    _cl = None
+def _ensure_cupy() -> Any:
+    """Lazily import cupy on demand without touching CUDA DLLs during CPU-only runs."""
+    global _cp, _cupy_import_attempted
+    if _cp is not None:
+        return _cp
+    with _init_lock:
+        if _cp is not None:
+            return _cp
+        if _cupy_import_attempted and sys.modules.get("cupy") is None:
+            return None
+        _cupy_import_attempted = True
+        try:
+            import cupy as cp_mod  # type: ignore[import-not-found]
+        except Exception:
+            _cp = None
+        else:
+            _cp = cp_mod
+        return _cp
+
+
+def _ensure_opencl() -> Any:
+    """Lazily import pyopencl on demand without touching OpenCL DLLs during CPU-only runs."""
+    global _cl, _opencl_import_attempted
+    if _cl is not None:
+        return _cl
+    with _init_lock:
+        if _cl is not None:
+            return _cl
+        if _opencl_import_attempted and sys.modules.get("pyopencl") is None:
+            return None
+        _opencl_import_attempted = True
+        try:
+            import pyopencl as cl_mod  # type: ignore[import-not-found]
+        except Exception:
+            _cl = None
+        else:
+            _cl = cl_mod
+        return _cl
+
+
+def clear_gpu_cache() -> None:
+    """Release cached GPU memory pools without triggering CUDA/OpenCL DLL imports."""
+    cp = sys.modules.get("cupy")
+    if cp is not None:
+        with contextlib.suppress(Exception):
+            cp.get_default_memory_pool().free_all_blocks()
+        with contextlib.suppress(Exception):
+            cp.get_default_pinned_memory_pool().free_all_blocks()
+
+
+def _is_explicit_gpu_request(requested: str) -> bool:
+    return requested in {"cuda", "opencl", "gpu"}
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    cp = sys.modules.get("cupy")
+    if cp is not None:
+        oom_cls = getattr(
+            getattr(getattr(cp, "cuda", None), "memory", None),
+            "OutOfMemoryError",
+            None,
+        )
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+    cl = sys.modules.get("pyopencl")
+    if cl is not None:
+        cl_mem_err = getattr(cl, "MemoryError", None)
+        if cl_mem_err is not None and isinstance(exc, cl_mem_err):
+            return True
+    msg = str(exc).lower()
+    return "out of memory" in msg or "mem_object_allocation_failure" in msg
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,33 +142,8 @@ class BackendInfo:
     requested: str
 
 
-def _normalize_requested_device(device: str | None = None) -> str:
-    if device is not None:
-        token = str(device).strip().lower()
-    else:
-        override = getattr(_thread_state, "device_override", None)
-        if override is not None:
-            token = str(override).strip().lower()
-        else:
-            env_dev = os.environ.get(DEFAULT_ENV_DEVICE, "").strip().lower()
-            env_flag = os.environ.get(DEFAULT_ENV_GPU_FLAG, "").strip().lower()
-            env_synrad = os.environ.get(DEFAULT_ENV_SYNRAD_GPU, "").strip().lower()
-            if env_dev:
-                token = env_dev
-            elif env_flag in {"0", "false", "no", "off", "cpu"}:
-                token = "cpu"
-            elif env_flag in {"1", "true", "yes", "on", "gpu", "auto"}:
-                token = "auto"
-            elif env_flag:
-                token = env_flag
-            elif env_synrad in {"0", "false", "no", "off", "cpu"}:
-                token = "cpu"
-            elif env_synrad in {"1", "true", "yes", "on", "gpu", "auto"}:
-                token = "auto"
-            elif env_synrad:
-                token = env_synrad
-            else:
-                token = "auto"
+def _normalize_device_token(raw: str) -> str:
+    token = raw.strip().lower()
     if token in {"", "auto", "default"}:
         return "auto"
     if token in {"gpu", "cuda", "cupy"}:
@@ -104,13 +157,67 @@ def _normalize_requested_device(device: str | None = None) -> str:
     )
 
 
+def _is_silx_opencl_disabled() -> bool:
+    val = os.environ.get(DEFAULT_ENV_SILX_OPENCL, "").strip().lower()
+    return val in _DISABLE_TOKENS
+
+
+def _resolve_env_device() -> str:
+    env_dev = os.environ.get(DEFAULT_ENV_DEVICE, "").strip().lower()
+    env_flag = os.environ.get(DEFAULT_ENV_GPU_FLAG, "").strip().lower()
+    env_synrad = os.environ.get(DEFAULT_ENV_SYNRAD_GPU, "").strip().lower()
+
+    if env_dev:
+        normalized = _normalize_device_token(env_dev)
+        if normalized != "auto":
+            return normalized
+
+    if env_flag:
+        if env_flag in _DISABLE_TOKENS:
+            return "cpu"
+        if env_flag in {"1", "true", "yes", "on", "gpu"}:
+            return "auto"
+        if env_flag not in {"auto", "default"}:
+            return _normalize_device_token(env_flag)
+
+    if env_synrad:
+        if env_synrad in _DISABLE_TOKENS:
+            return "cpu"
+        if env_synrad in {"1", "true", "yes", "on", "gpu", "auto", "default"}:
+            return "auto"
+        return _normalize_device_token(env_synrad)
+
+    return "auto"
+
+
+def _normalize_requested_device(device: str | None = None) -> str:
+    if device is not None:
+        if not isinstance(device, str):
+            raise TypeError(f"device must be a string or None; got {type(device).__name__}")
+        normalized = _normalize_device_token(device)
+        if normalized != "auto":
+            return normalized
+        return _resolve_env_device()
+
+    override = getattr(_thread_state, "device_override", None)
+    if override is not None:
+        normalized = _normalize_device_token(str(override))
+        if normalized != "auto":
+            return normalized
+    return _resolve_env_device()
+
+
 @contextlib.contextmanager
 def device_context(device: str | None) -> Iterator[None]:
     """Override the active CrystalShift XRD compute device within a thread block."""
     previous = getattr(_thread_state, "device_override", None)
-    _thread_state.device_override = (
-        None if device is None else _normalize_requested_device(device)
-    )
+    if device is None:
+        next_override: str | None = None
+    else:
+        if not isinstance(device, str):
+            raise TypeError(f"device must be a string or None; got {type(device).__name__}")
+        next_override = _normalize_device_token(device)
+    _thread_state.device_override = next_override
     try:
         yield
     finally:
@@ -153,12 +260,13 @@ def score_opencl_device(platform: Any, device: Any) -> tuple[int, int, int, int,
 def select_opencl_device(
     platforms: Sequence[Any] | None = None,
 ) -> tuple[Any, Any, int, int, tuple[int, ...]] | None:
-    """Select the highest-ranked fp64-capable OpenCL GPU device."""
+    """Select the highest-ranked fp64-capable discrete OpenCL GPU device."""
+    cl = _ensure_opencl() if platforms is None else _cl
     if platforms is None:
-        if _cl is None:
+        if cl is None:
             return None
         try:
-            platforms = list(_cl.get_platforms())
+            platforms = list(cl.get_platforms())
         except Exception:
             return None
 
@@ -166,8 +274,8 @@ def select_opencl_device(
     for p_idx, plat in enumerate(platforms):
         try:
             devices = (
-                plat.get_devices(device_type=_cl.device_type.GPU)
-                if _cl is not None
+                plat.get_devices(device_type=cl.device_type.GPU)
+                if cl is not None
                 else plat.get_devices()
             )
         except Exception:
@@ -177,7 +285,7 @@ def select_opencl_device(
                 continue
         for d_idx, dev in enumerate(devices):
             score = score_opencl_device(plat, dev)
-            if score[0] <= 0:
+            if score[0] <= 0 or score[1] <= 0:
                 continue
             candidates.append((score, p_idx, d_idx, plat, dev))
     if not candidates:
@@ -194,19 +302,18 @@ def _init_cupy() -> dict[str, Any]:
     with _init_lock:
         if _cupy_state is not None:
             return _cupy_state
-        if _cp is None:
+        cp = _ensure_cupy()
+        if cp is None:
             _cupy_state = {"available": False, "reason": "cupy not installed"}
             return _cupy_state
         try:
-            count = int(_cp.cuda.runtime.getDeviceCount())
+            count = int(cp.cuda.runtime.getDeviceCount())
             if count <= 0:
                 _cupy_state = {"available": False, "reason": "no CUDA devices"}
                 return _cupy_state
-            best_idx = 0
-            best_key = (-1, -1, -1)
-            best_props: dict[str, Any] = {}
+            ranked: list[tuple[tuple[int, int, int], int, dict[str, Any]]] = []
             for idx in range(count):
-                props = _cp.cuda.runtime.getDeviceProperties(idx)
+                props = cp.cuda.runtime.getDeviceProperties(idx)
                 raw_name = props.get("name", b"")
                 name = (
                     raw_name.decode("utf-8", errors="replace")
@@ -216,26 +323,46 @@ def _init_cupy() -> dict[str, Any]:
                 integrated = int(props.get("integrated", 0) or 0)
                 sms = int(props.get("multiProcessorCount", 0) or 0)
                 total_mem = int(props.get("totalGlobalMem", 0) or 0)
-                is_nv = 1 if ("NVIDIA" in name.upper() or "RTX" in name.upper()) else 0
+                upper = name.upper()
+                is_nv = (
+                    1
+                    if (
+                        ("NVIDIA" in upper or "RTX" in upper or "GEFORCE" in upper)
+                        and integrated == 0
+                    )
+                    else 0
+                )
                 key = (1 - integrated, is_nv, sms * 10_000 + (total_mem // (1024 * 1024)))
-                if key > best_key:
-                    best_key = key
-                    best_idx = idx
-                    best_props = {
+                ranked.append((
+                    key,
+                    idx,
+                    {
                         "name": name,
                         "sms": sms,
                         "total_mem": total_mem,
+                    },
+                ))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            last_exc: Exception | None = None
+            for _key, cand_idx, cand_props in ranked:
+                try:
+                    with cp.cuda.Device(cand_idx):
+                        probe = cp.asarray([1.0, 2.0], dtype=cp.float64)
+                        if float(cp.sum(probe).get()) != 3.0:
+                            raise RuntimeError("CUDA float64 probe failed")
+                    _cupy_state = {
+                        "available": True,
+                        "device_index": cand_idx,
+                        "device_name": cand_props["name"],
+                        "compute_units": cand_props["sms"],
+                        "total_mem": cand_props["total_mem"],
                     }
-            with _cp.cuda.Device(best_idx):
-                probe = _cp.asarray([1.0, 2.0], dtype=_cp.float64)
-                if float(_cp.sum(probe).get()) != 3.0:
-                    raise RuntimeError("CUDA float64 probe failed")
+                    return _cupy_state
+                except Exception as exc:
+                    last_exc = exc
             _cupy_state = {
-                "available": True,
-                "device_index": best_idx,
-                "device_name": best_props["name"],
-                "compute_units": best_props["sms"],
-                "total_mem": best_props["total_mem"],
+                "available": False,
+                "reason": str(last_exc) if last_exc else "CUDA probe failed",
             }
         except Exception as exc:
             _cupy_state = {"available": False, "reason": str(exc)}
@@ -343,7 +470,8 @@ def _init_opencl() -> dict[str, Any]:
     with _init_lock:
         if _opencl_state is not None:
             return _opencl_state
-        if _cl is None:
+        cl = _ensure_opencl()
+        if cl is None:
             _opencl_state = {"available": False, "reason": "pyopencl not installed"}
             return _opencl_state
         try:
@@ -352,9 +480,9 @@ def _init_opencl() -> dict[str, Any]:
                 _opencl_state = {"available": False, "reason": "no fp64 OpenCL GPU device"}
                 return _opencl_state
             plat, dev, p_idx, d_idx, score = selected
-            ctx = _cl.Context([dev])
-            queue = _cl.CommandQueue(ctx)
-            prg = _cl.Program(ctx, _OPENCL_KERNEL_SRC).build()
+            ctx = cl.Context([dev])
+            queue = cl.CommandQueue(ctx)
+            prg = cl.Program(ctx, _OPENCL_KERNEL_SRC).build()
             _opencl_state = {
                 "available": True,
                 "platform_index": p_idx,
@@ -368,8 +496,8 @@ def _init_opencl() -> dict[str, Any]:
                 "score": score,
                 "context": ctx,
                 "queue": queue,
-                "sf_kernel": _cl.Kernel(prg, "eval_cmcm_4c_f64"),
-                "spec_kernel": _cl.Kernel(prg, "eval_powder_spectra_f64"),
+                "sf_kernel": cl.Kernel(prg, "eval_cmcm_4c_f64"),
+                "spec_kernel": cl.Kernel(prg, "eval_powder_spectra_f64"),
             }
         except Exception as exc:
             _opencl_state = {"available": False, "reason": str(exc)}
@@ -417,7 +545,10 @@ def resolve_backend(device: str | None = None) -> BackendInfo:
             )
 
     if requested in {"auto", "gpu", "opencl"}:
-        cl_info = _init_opencl()
+        if requested in {"auto", "gpu"} and _is_silx_opencl_disabled():
+            cl_info: dict[str, Any] = {"available": False, "reason": "SILX_OPENCL disabled"}
+        else:
+            cl_info = _init_opencl()
         if cl_info.get("available"):
             return BackendInfo(
                 backend="opencl",
@@ -428,6 +559,17 @@ def resolve_backend(device: str | None = None) -> BackendInfo:
                 dedicated_memory_bytes=(
                     0 if cl_info["unified_mem"] else int(cl_info["global_mem"])
                 ),
+                supports_fp64=True,
+                requested=requested,
+            )
+        if requested == "opencl":
+            return BackendInfo(
+                backend="cpu",
+                device_name="CPU fallback (OpenCL unavailable)",
+                platform_name="Python/NumPy",
+                vendor_id=0,
+                compute_units=os.cpu_count() or 1,
+                dedicated_memory_bytes=0,
                 supports_fp64=True,
                 requested=requested,
             )
@@ -445,10 +587,19 @@ def resolve_backend(device: str | None = None) -> BackendInfo:
 
 
 def get_gpu_status(device: str | None = None) -> dict[str, Any]:
-    """Return active backend and hardware capability metadata."""
+    """Return active backend and hardware capability metadata without probing disabled backends."""
     active = resolve_backend(device)
-    cu = _init_cupy()
-    cl_info = _init_opencl()
+    if active.requested == "cpu":
+        cu: dict[str, Any] = {"available": False}
+        cl_info: dict[str, Any] = {"available": False}
+    else:
+        probe_cuda = active.requested in {"auto", "gpu", "cuda"} or _resolve_env_device() != "cpu"
+        probe_opencl = active.requested == "opencl" or (
+            not _is_silx_opencl_disabled()
+            and (active.requested in {"auto", "gpu"} or _resolve_env_device() != "cpu")
+        )
+        cu = _init_cupy() if probe_cuda else {"available": False}
+        cl_info = _init_opencl() if probe_opencl else {"available": False}
     return {
         "default_policy": "auto",
         "active_backend": active.backend,
@@ -462,13 +613,19 @@ def get_gpu_status(device: str | None = None) -> dict[str, Any]:
     }
 
 
+def gpu_info(device: str | None = None) -> dict[str, Any]:
+    """Alias for ``get_gpu_status``."""
+    return get_gpu_status(device)
+
+
 def _vram_budget_bytes(backend: str) -> int:
-    if backend == "cuda" and _cp is not None:
+    if backend == "cuda":
         cu = _init_cupy()
-        if cu.get("available"):
+        cp = _ensure_cupy()
+        if cu.get("available") and cp is not None:
             try:
-                with _cp.cuda.Device(int(cu["device_index"])):
-                    free_b, _total_b = _cp.cuda.runtime.memGetInfo()
+                with cp.cuda.Device(int(cu["device_index"])):
+                    free_b, _total_b = cp.cuda.runtime.memGetInfo()
                 return max(
                     64 * 1024 * 1024,
                     min(int(free_b * _MAX_VRAM_FRACTION), _MAX_CHUNK_BYTES),
@@ -573,6 +730,7 @@ def evaluate_composition_form_factors(
     | None = None,
 ) -> NDArray[np.float64]:
     """Evaluate effective X-ray form factors f_eff(s) in float64 on GPU or CPU."""
+    requested = _normalize_requested_device(device)
     s_arr = np.ascontiguousarray(s_values, dtype=np.float64)
     if np.any(~np.isfinite(s_arr)) or np.any(s_arr < 0.0):
         raise ValueError("s must be non-negative")
@@ -584,17 +742,25 @@ def evaluate_composition_form_factors(
     fracs, zs, ca, cb = (
         prepare_composition_params(composition) if prepared is None else prepared
     )
+    if requested == "cpu" or s_flat.size < _FORM_FACTOR_GPU_MIN_ELEMENTS:
+        return _composition_form_factors_xp(np, s_flat, fracs, zs, ca, cb).reshape(orig_shape)
+
     info = resolve_backend(device)
-    if info.backend == "cuda" and _cp is not None and s_flat.size >= 64:
+    if info.backend == "cuda":
         cu = _init_cupy()
-        try:
-            with _cp.cuda.Device(int(cu["device_index"])):
-                out = _cp.asnumpy(_composition_form_factors_xp(_cp, s_flat, fracs, zs, ca, cb))
-                return out.reshape(orig_shape)
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        cp = _ensure_cupy()
+        if cu.get("available") and cp is not None:
+            try:
+                with cp.cuda.Device(int(cu["device_index"])):
+                    out = cp.asnumpy(_composition_form_factors_xp(cp, s_flat, fracs, zs, ca, cb))
+                    return out.reshape(orig_shape)
+            except _VALIDATION_ERRORS:
+                raise
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    clear_gpu_cache()
+                elif _is_explicit_gpu_request(info.requested):
+                    raise
 
     return _composition_form_factors_xp(np, s_flat, fracs, zs, ca, cb).reshape(orig_shape)
 
@@ -628,6 +794,7 @@ def evaluate_cmcm_4c_batch(
     device: str | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """Evaluate Cmcm 4c (re, im, F^2) across (N_states, M_hkl) in float64."""
+    requested = _normalize_requested_device(device)
     hkls_arr = _coerce_hkls_int32(hkls)
     y_raw = np.asarray(y_values, dtype=np.float64)
     if y_raw.ndim > 1:
@@ -655,61 +822,89 @@ def evaluate_cmcm_4c_batch(
             f"form_factors must be scalar, ({n_hkl},), or ({n_states}, {n_hkl}); got {ff_arr.shape}"
         )
 
-    info = resolve_backend(device)
     total_evals = n_states * n_hkl
-    if info.backend == "cuda" and _cp is not None and total_evals >= 32:
-        cu = _init_cupy()
-        try:
-            with _cp.cuda.Device(int(cu["device_index"])):
-                state_chunk = max(
-                    1,
-                    _vram_budget_bytes("cuda") // max(64, n_hkl * 8 * 10),
-                )
-                h_d = _cp.asarray(hkls_arr[:, 0], dtype=_cp.float64)[None, :]
-                k_d = _cp.asarray(hkls_arr[:, 1], dtype=_cp.float64)[None, :]
-                l_d = _cp.asarray(hkls_arr[:, 2], dtype=_cp.float64)[None, :]
-                out_re = np.empty((n_states, n_hkl), dtype=np.float64)
-                out_im = np.empty((n_states, n_hkl), dtype=np.float64)
-                out_f2 = np.empty((n_states, n_hkl), dtype=np.float64)
-                two_pi = 2.0 * math.pi
-                pos = 0
-                while pos < n_states:
-                    try:
-                        end = min(n_states, pos + state_chunk)
-                        y_d = _cp.asarray(y_arr[pos:end], dtype=_cp.float64)[:, None]
-                        ff_d = _cp.asarray(ff_2d[pos:end], dtype=_cp.float64)
-                        p0 = two_pi * (k_d * y_d + 0.25 * l_d)
-                        p1 = two_pi * (-k_d * y_d + 0.75 * l_d)
-                        p2 = two_pi * (0.5 * h_d + k_d * (0.5 + y_d) + 0.25 * l_d)
-                        p3 = two_pi * (0.5 * h_d + k_d * (0.5 - y_d) + 0.75 * l_d)
-                        re_d = ff_d * (_cp.cos(p0) + _cp.cos(p1) + _cp.cos(p2) + _cp.cos(p3))
-                        im_d = ff_d * (_cp.sin(p0) + _cp.sin(p1) + _cp.sin(p2) + _cp.sin(p3))
-                        f2_d = re_d * re_d + im_d * im_d
-                        f2_d = _cp.where(_cp.abs(f2_d) < 1e-12, 0.0, f2_d)
-                        out_re[pos:end] = _cp.asnumpy(re_d)
-                        out_im[pos:end] = _cp.asnumpy(im_d)
-                        out_f2[pos:end] = _cp.asnumpy(f2_d)
-                        pos = end
-                    except MemoryError:
-                        if state_chunk <= 1:
-                            raise
-                        state_chunk //= 2
-                return out_re, out_im, out_f2
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+    if requested == "cpu" or total_evals < _CMCM_4C_GPU_MIN_EVALS:
+        return _cmcm_4c_cpu(hkls_arr, y_arr, ff_2d)
 
-    if info.backend == "opencl" and _cl is not None and total_evals >= 32:
+    info = resolve_backend(device)
+    if info.backend == "cuda":
+        cu = _init_cupy()
+        cp = _ensure_cupy()
+        if cu.get("available") and cp is not None:
+            try:
+                with cp.cuda.Device(int(cu["device_index"])):
+                    state_chunk = max(
+                        1,
+                        _vram_budget_bytes("cuda") // max(64, n_hkl * 8 * 10),
+                    )
+                    h_d = cp.asarray(hkls_arr[:, 0], dtype=cp.float64)[None, :]
+                    k_d = cp.asarray(hkls_arr[:, 1], dtype=cp.float64)[None, :]
+                    l_d = cp.asarray(hkls_arr[:, 2], dtype=cp.float64)[None, :]
+                    out_re = np.empty((n_states, n_hkl), dtype=np.float64)
+                    out_im = np.empty((n_states, n_hkl), dtype=np.float64)
+                    out_f2 = np.empty((n_states, n_hkl), dtype=np.float64)
+                    two_pi = 2.0 * math.pi
+                    pos = 0
+                    while pos < n_states:
+                        try:
+                            end = min(n_states, pos + state_chunk)
+                            y_d = cp.asarray(y_arr[pos:end], dtype=cp.float64)[:, None]
+                            ff_d = cp.asarray(ff_2d[pos:end], dtype=cp.float64)
+                            p0 = two_pi * (k_d * y_d + 0.25 * l_d)
+                            p1 = two_pi * (-k_d * y_d + 0.75 * l_d)
+                            p2 = two_pi * (0.5 * h_d + k_d * (0.5 + y_d) + 0.25 * l_d)
+                            p3 = two_pi * (0.5 * h_d + k_d * (0.5 - y_d) + 0.75 * l_d)
+                            re_d = ff_d * (cp.cos(p0) + cp.cos(p1) + cp.cos(p2) + cp.cos(p3))
+                            im_d = ff_d * (cp.sin(p0) + cp.sin(p1) + cp.sin(p2) + cp.sin(p3))
+                            f2_d = re_d * re_d + im_d * im_d
+                            f2_d = cp.where(cp.abs(f2_d) < 1e-12, 0.0, f2_d)
+                            out_re[pos:end] = cp.asnumpy(re_d)
+                            out_im[pos:end] = cp.asnumpy(im_d)
+                            out_f2[pos:end] = cp.asnumpy(f2_d)
+                            pos = end
+                        except Exception as exc:
+                            if not _is_oom_error(exc):
+                                raise
+                            clear_gpu_cache()
+                            if state_chunk <= 1:
+                                raise
+                            state_chunk //= 2
+                    return out_re, out_im, out_f2
+            except _VALIDATION_ERRORS:
+                raise
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    clear_gpu_cache()
+                elif _is_explicit_gpu_request(info.requested):
+                    if (
+                        info.requested == "gpu"
+                        and not _is_silx_opencl_disabled()
+                        and _init_opencl().get("available")
+                    ):
+                        info = BackendInfo(
+                            backend="opencl",
+                            device_name=info.device_name,
+                            platform_name=info.platform_name,
+                            vendor_id=info.vendor_id,
+                            compute_units=info.compute_units,
+                            dedicated_memory_bytes=info.dedicated_memory_bytes,
+                            supports_fp64=info.supports_fp64,
+                            requested="opencl",
+                        )
+                    else:
+                        raise
+
+    if info.backend == "opencl":
         cl_info = _init_opencl()
-        if cl_info.get("available"):
+        cl = _ensure_opencl()
+        if cl_info.get("available") and cl is not None:
             try:
                 with _opencl_exec_lock:
                     ctx = cl_info["context"]
                     queue = cl_info["queue"]
                     kern = cl_info["sf_kernel"]
-                    mf = _cl.mem_flags
-                    hkls_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=hkls_arr)
+                    mf = cl.mem_flags
+                    hkls_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=hkls_arr)
                     state_chunk = max(
                         1,
                         _vram_budget_bytes("opencl") // max(64, n_hkl * 8 * 6),
@@ -722,11 +917,11 @@ def evaluate_cmcm_4c_batch(
                         count = (end - pos) * n_hkl
                         y_sub = np.ascontiguousarray(y_arr[pos:end], dtype=np.float64)
                         ff_sub = np.ascontiguousarray(ff_2d[pos:end], dtype=np.float64)
-                        y_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_sub)
-                        ff_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ff_sub)
-                        re_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
-                        im_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
-                        f2_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
+                        y_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_sub)
+                        ff_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ff_sub)
+                        re_b = cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
+                        im_b = cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
+                        f2_b = cl.Buffer(ctx, mf.WRITE_ONLY, size=count * 8)
                         kern(
                             queue,
                             (count,),
@@ -739,14 +934,15 @@ def evaluate_cmcm_4c_batch(
                             im_b,
                             f2_b,
                         )
-                        _cl.enqueue_copy(queue, out_re[pos:end], re_b)
-                        _cl.enqueue_copy(queue, out_im[pos:end], im_b)
-                        _cl.enqueue_copy(queue, out_f2[pos:end], f2_b).wait()
+                        cl.enqueue_copy(queue, out_re[pos:end], re_b)
+                        cl.enqueue_copy(queue, out_im[pos:end], im_b)
+                        cl.enqueue_copy(queue, out_f2[pos:end], f2_b).wait()
                     return out_re, out_im, out_f2
             except _VALIDATION_ERRORS:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                if _is_explicit_gpu_request(info.requested) and not _is_oom_error(exc):
+                    raise
 
     return _cmcm_4c_cpu(hkls_arr, y_arr, ff_2d)
 
@@ -772,25 +968,56 @@ def evaluate_unit_f2_grid(
     device: str | None = None,
 ) -> NDArray[np.float64]:
     """Evaluate analytic unit F^2 across (M_hkl, N_y) in float64 on GPU or CPU."""
+    requested = _normalize_requested_device(device)
     hkls_arr = _coerce_hkls_int32(hkls)
     y_raw = np.asarray(y_values, dtype=np.float64)
     if y_raw.ndim > 1:
         raise ValueError(f"y_values must be 1D, got shape {y_raw.shape}")
     y_arr = np.ascontiguousarray(y_raw.reshape(-1), dtype=np.float64)
-    if hkls_arr.shape[0] == 0 or y_arr.shape[0] == 0:
-        return np.zeros((hkls_arr.shape[0], y_arr.shape[0]), dtype=np.float64)
+    n_hkl = hkls_arr.shape[0]
+    n_y = y_arr.shape[0]
+    if n_hkl == 0 or n_y == 0:
+        return np.zeros((n_hkl, n_y), dtype=np.float64)
 
     allowed = ((hkls_arr[:, 0] + hkls_arr[:, 1]) % 2) == 0
+    if requested == "cpu" or n_hkl * n_y < _UNIT_F2_GPU_MIN_EVALS:
+        return _unit_f2_xp(np, hkls_arr, y_arr, allowed)
+
     info = resolve_backend(device)
-    if info.backend == "cuda" and _cp is not None and hkls_arr.shape[0] * y_arr.shape[0] >= 64:
+    if info.backend == "cuda":
         cu = _init_cupy()
-        try:
-            with _cp.cuda.Device(int(cu["device_index"])):
-                return _cp.asnumpy(_unit_f2_xp(_cp, hkls_arr, y_arr, allowed))
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        cp = _ensure_cupy()
+        if cu.get("available") and cp is not None:
+            try:
+                with cp.cuda.Device(int(cu["device_index"])):
+                    y_chunk = max(
+                        1,
+                        _vram_budget_bytes("cuda") // max(64, n_hkl * 8 * 8),
+                    )
+                    out = np.empty((n_hkl, n_y), dtype=np.float64)
+                    pos = 0
+                    while pos < n_y:
+                        try:
+                            end = min(n_y, pos + y_chunk)
+                            out[:, pos:end] = cp.asnumpy(
+                                _unit_f2_xp(cp, hkls_arr, y_arr[pos:end], allowed)
+                            )
+                            pos = end
+                        except Exception as exc:
+                            if not _is_oom_error(exc):
+                                raise
+                            clear_gpu_cache()
+                            if y_chunk <= 1:
+                                raise
+                            y_chunk //= 2
+                    return out
+            except _VALIDATION_ERRORS:
+                raise
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    clear_gpu_cache()
+                elif _is_explicit_gpu_request(info.requested):
+                    raise
 
     return _unit_f2_xp(np, hkls_arr, y_arr, allowed)
 
@@ -869,6 +1096,7 @@ def synthesize_spectra_batch(
     device: str | None = None,
 ) -> NDArray[np.float64]:
     """Synthesize (N_frames, N_points) powder patterns in float64 on GPU or CPU."""
+    requested = _normalize_requested_device(device)
     if not math.isfinite(fwhm_deg) or fwhm_deg <= 0:
         raise ValueError("FWHM must be positive")
     if profile_kind not in _VALID_PROFILE_KINDS:
@@ -902,55 +1130,86 @@ def synthesize_spectra_batch(
     cutoff = 20.0 * fwhm_deg
     kind_code = 0 if profile_kind == "gaussian" else (1 if profile_kind == "lorentzian" else 2)
 
-    info = resolve_backend(device)
-    if info.backend == "cuda" and _cp is not None:
-        cu = _init_cupy()
-        try:
-            with _cp.cuda.Device(int(cu["device_index"])):
-                budget = _vram_budget_bytes("cuda")
-                bytes_per_frame = max(64, n_peaks * n_points * 8 * 3)
-                frame_chunk = max(1, budget // bytes_per_frame)
-                x_d = _cp.asarray(x_arr, dtype=_cp.float64)
-                out = np.empty((n_frames, n_points), dtype=np.float64)
-                pos = 0
-                while pos < n_frames:
-                    try:
-                        end = min(n_frames, pos + frame_chunk)
-                        c_d = _cp.asarray(c_arr[pos:end], dtype=_cp.float64)[:, :, None]
-                        w_d = _cp.asarray(w_arr[pos:end], dtype=_cp.float64)[:, :, None]
-                        chunk_d = _spectra_chunk_xp(
-                            _cp,
-                            x_d,
-                            c_d,
-                            w_d,
-                            cutoff,
-                            sigma,
-                            gamma,
-                            kind_code,
-                            pseudo_voigt_eta,
-                        )
-                        out[pos:end] = _cp.asnumpy(chunk_d)
-                        pos = end
-                    except MemoryError:
-                        if frame_chunk <= 1:
-                            raise
-                        frame_chunk //= 2
-                return out[0] if squeeze_1d else out
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+    if requested == "cpu" or n_frames * n_peaks * n_points < _SPECTRA_GPU_MIN_WORK:
+        out_cpu = _spectra_cpu(
+            x_arr, c_arr, w_arr, fwhm_deg, kind_code, pseudo_voigt_eta
+        )
+        return out_cpu[0] if squeeze_1d else out_cpu
 
-    if info.backend == "opencl" and _cl is not None:
+    info = resolve_backend(device)
+    if info.backend == "cuda":
+        cu = _init_cupy()
+        cp = _ensure_cupy()
+        if cu.get("available") and cp is not None:
+            try:
+                with cp.cuda.Device(int(cu["device_index"])):
+                    budget = _vram_budget_bytes("cuda")
+                    bytes_per_frame = max(64, n_peaks * n_points * 8 * 3)
+                    frame_chunk = max(1, budget // bytes_per_frame)
+                    x_d = cp.asarray(x_arr, dtype=cp.float64)
+                    out = np.empty((n_frames, n_points), dtype=np.float64)
+                    pos = 0
+                    while pos < n_frames:
+                        try:
+                            end = min(n_frames, pos + frame_chunk)
+                            c_d = cp.asarray(c_arr[pos:end], dtype=cp.float64)[:, :, None]
+                            w_d = cp.asarray(w_arr[pos:end], dtype=cp.float64)[:, :, None]
+                            chunk_d = _spectra_chunk_xp(
+                                cp,
+                                x_d,
+                                c_d,
+                                w_d,
+                                cutoff,
+                                sigma,
+                                gamma,
+                                kind_code,
+                                pseudo_voigt_eta,
+                            )
+                            out[pos:end] = cp.asnumpy(chunk_d)
+                            pos = end
+                        except Exception as exc:
+                            if not _is_oom_error(exc):
+                                raise
+                            clear_gpu_cache()
+                            if frame_chunk <= 1:
+                                raise
+                            frame_chunk //= 2
+                    return out[0] if squeeze_1d else out
+            except _VALIDATION_ERRORS:
+                raise
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    clear_gpu_cache()
+                elif _is_explicit_gpu_request(info.requested):
+                    if (
+                        info.requested == "gpu"
+                        and not _is_silx_opencl_disabled()
+                        and _init_opencl().get("available")
+                    ):
+                        info = BackendInfo(
+                            backend="opencl",
+                            device_name=info.device_name,
+                            platform_name=info.platform_name,
+                            vendor_id=info.vendor_id,
+                            compute_units=info.compute_units,
+                            dedicated_memory_bytes=info.dedicated_memory_bytes,
+                            supports_fp64=info.supports_fp64,
+                            requested="opencl",
+                        )
+                    else:
+                        raise
+
+    if info.backend == "opencl":
         cl_info = _init_opencl()
-        if cl_info.get("available"):
+        cl = _ensure_opencl()
+        if cl_info.get("available") and cl is not None:
             try:
                 with _opencl_exec_lock:
                     ctx = cl_info["context"]
                     queue = cl_info["queue"]
                     kern = cl_info["spec_kernel"]
-                    mf = _cl.mem_flags
-                    x_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
+                    mf = cl.mem_flags
+                    x_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
                     frame_chunk = max(
                         1,
                         _vram_budget_bytes("opencl") // max(64, (n_points + n_peaks * 2) * 8),
@@ -962,9 +1221,9 @@ def synthesize_spectra_batch(
                         total_items = b_count * n_points
                         c_sub = np.ascontiguousarray(c_arr[pos:end], dtype=np.float64)
                         w_sub = np.ascontiguousarray(w_arr[pos:end], dtype=np.float64)
-                        c_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_sub)
-                        w_b = _cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=w_sub)
-                        out_b = _cl.Buffer(ctx, mf.WRITE_ONLY, size=total_items * 8)
+                        c_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=c_sub)
+                        w_b = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=w_sub)
+                        out_b = cl.Buffer(ctx, mf.WRITE_ONLY, size=total_items * 8)
                         kern(
                             queue,
                             (total_items,),
@@ -981,12 +1240,13 @@ def synthesize_spectra_batch(
                             np.float64(pseudo_voigt_eta),
                             out_b,
                         )
-                        _cl.enqueue_copy(queue, out[pos:end], out_b).wait()
+                        cl.enqueue_copy(queue, out[pos:end], out_b).wait()
                     return out[0] if squeeze_1d else out
             except _VALIDATION_ERRORS:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                if _is_explicit_gpu_request(info.requested) and not _is_oom_error(exc):
+                    raise
 
     out_cpu = _spectra_cpu(
         x_arr, c_arr, w_arr, fwhm_deg, kind_code, pseudo_voigt_eta
@@ -1020,6 +1280,7 @@ def evaluate_fit_chi2_grid(
     device: str | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Evaluate optimal non-negative scale S(y) and chi^2(y) across y_grid."""
+    requested = _normalize_requested_device(device)
     m_arr = np.ascontiguousarray(model_matrix, dtype=np.float64)
     obs_arr = np.ascontiguousarray(i_obs, dtype=np.float64).reshape(-1)
     w_arr = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
@@ -1029,20 +1290,49 @@ def evaluate_fit_chi2_grid(
         raise ValueError(
             "model_matrix columns, i_obs length, and weights length must match"
         )
-    if m_arr.shape[0] == 0:
+    n_rows, n_cols = m_arr.shape
+    if n_rows == 0:
         empty = np.zeros((0,), dtype=np.float64)
         return empty, empty.copy()
 
+    if requested == "cpu" or m_arr.size < _FIT_CHI2_GPU_MIN_ELEMENTS:
+        return _fit_chi2_xp(np, m_arr, obs_arr, w_arr)
+
     info = resolve_backend(device)
-    if info.backend == "cuda" and _cp is not None and m_arr.size >= 64:
+    if info.backend == "cuda":
         cu = _init_cupy()
-        try:
-            with _cp.cuda.Device(int(cu["device_index"])):
-                scale_d, chi2_d = _fit_chi2_xp(_cp, m_arr, obs_arr, w_arr)
-                return _cp.asnumpy(scale_d), _cp.asnumpy(chi2_d)
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        cp = _ensure_cupy()
+        if cu.get("available") and cp is not None:
+            try:
+                with cp.cuda.Device(int(cu["device_index"])):
+                    row_chunk = max(
+                        1,
+                        _vram_budget_bytes("cuda") // max(64, n_cols * 8 * 6),
+                    )
+                    out_scale = np.empty((n_rows,), dtype=np.float64)
+                    out_chi2 = np.empty((n_rows,), dtype=np.float64)
+                    pos = 0
+                    while pos < n_rows:
+                        try:
+                            end = min(n_rows, pos + row_chunk)
+                            scale_d, chi2_d = _fit_chi2_xp(cp, m_arr[pos:end], obs_arr, w_arr)
+                            out_scale[pos:end] = cp.asnumpy(scale_d)
+                            out_chi2[pos:end] = cp.asnumpy(chi2_d)
+                            pos = end
+                        except Exception as exc:
+                            if not _is_oom_error(exc):
+                                raise
+                            clear_gpu_cache()
+                            if row_chunk <= 1:
+                                raise
+                            row_chunk //= 2
+                    return out_scale, out_chi2
+            except _VALIDATION_ERRORS:
+                raise
+            except Exception as exc:
+                if _is_oom_error(exc):
+                    clear_gpu_cache()
+                elif _is_explicit_gpu_request(info.requested):
+                    raise
 
     return _fit_chi2_xp(np, m_arr, obs_arr, w_arr)
